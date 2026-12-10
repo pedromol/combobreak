@@ -182,3 +182,57 @@ func TestFilterModel_Rejections(t *testing.T) {
 		})
 	}
 }
+
+func TestFilterModel_MinContextLength(t *testing.T) {
+	filter := NewModelFilter("combobreak").WithMinContext(131072)
+
+	baseCaps := &ModelCapabilities{
+		ToolCalling: boolPtr(true),
+		Reasoning:   boolPtr(true),
+	}
+
+	t.Run("Rejects model below minimum context", func(t *testing.T) {
+		m := ModelEntry{
+			ID:            "provider/small-ctx:free",
+			ContextLength: 8192,
+			Capabilities:  baseCaps,
+		}
+		res := filter.Evaluate(&m)
+		if res.Passed {
+			t.Fatalf("expected small context model to be rejected")
+		}
+		if res.MeetsMinContext {
+			t.Errorf("expected MeetsMinContext=false")
+		}
+	})
+
+	t.Run("Accepts model meeting minimum context", func(t *testing.T) {
+		m := ModelEntry{
+			ID:            "provider/large-ctx:free",
+			ContextLength: 131072,
+			Capabilities:  baseCaps,
+		}
+		res := filter.Evaluate(&m)
+		if !res.Passed {
+			t.Fatalf("expected 128k context model to pass, got notes: %v", res.RejectNotes)
+		}
+		if !res.MeetsMinContext {
+			t.Errorf("expected MeetsMinContext=true")
+		}
+	})
+
+	t.Run("Allows model without context metadata", func(t *testing.T) {
+		m := ModelEntry{
+			ID:            "provider/unknown-ctx:free",
+			ContextLength: 0,
+			Capabilities:  baseCaps,
+		}
+		res := filter.Evaluate(&m)
+		if !res.Passed {
+			t.Fatalf("expected model with unknown context (0) to pass, got notes: %v", res.RejectNotes)
+		}
+		if !res.MeetsMinContext {
+			t.Errorf("expected MeetsMinContext=true for unknown context")
+		}
+	})
+}

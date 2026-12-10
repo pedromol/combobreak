@@ -1,23 +1,26 @@
 package omniroute
 
 import (
+	"fmt"
 	"strings"
 )
 
 // FilterResult contains the detailed evaluation of a model
 type FilterResult struct {
-	Model       ModelEntry
-	Passed      bool
-	HasToolCall bool
-	HasReason   bool
-	IsFree      bool
-	FreeReason  string
-	RejectNotes []string
+	Model           ModelEntry
+	Passed          bool
+	HasToolCall     bool
+	HasReason       bool
+	IsFree          bool
+	MeetsMinContext bool
+	FreeReason      string
+	RejectNotes     []string
 }
 
 // ModelFilter encapsulates the logic to select eligible models for the combo
 type ModelFilter struct {
 	ExcludedComboName string
+	MinContextLength  int64
 }
 
 // NewModelFilter creates a filter instance
@@ -25,6 +28,24 @@ func NewModelFilter(excludedComboName string) *ModelFilter {
 	return &ModelFilter{
 		ExcludedComboName: strings.ToLower(excludedComboName),
 	}
+}
+
+// WithMinContext configures the minimum required context window in tokens (0 disables the check)
+func (f *ModelFilter) WithMinContext(minContextLength int64) *ModelFilter {
+	f.MinContextLength = minContextLength
+	return f
+}
+
+// MeetsMinContext checks if the model satisfies the minimum context length requirement.
+// Models without context metadata (ContextLength <= 0) are allowed by design.
+func (f *ModelFilter) MeetsMinContext(m *ModelEntry) bool {
+	if f.MinContextLength <= 0 {
+		return true
+	}
+	if m == nil || m.ContextLength <= 0 {
+		return true
+	}
+	return m.ContextLength >= f.MinContextLength
 }
 
 // HasToolCalling checks if the model supports tool/function calling
@@ -158,7 +179,12 @@ func (f *ModelFilter) Evaluate(m *ModelEntry) FilterResult {
 		res.RejectNotes = append(res.RejectNotes, "not free (neither in name nor zero cost)")
 	}
 
-	res.Passed = res.HasToolCall && res.HasReason && res.IsFree
+	res.MeetsMinContext = f.MeetsMinContext(m)
+	if !res.MeetsMinContext {
+		res.RejectNotes = append(res.RejectNotes, fmt.Sprintf("context length %d below minimum %d", m.ContextLength, f.MinContextLength))
+	}
+
+	res.Passed = res.HasToolCall && res.HasReason && res.IsFree && res.MeetsMinContext
 	return res
 }
 

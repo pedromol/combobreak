@@ -25,7 +25,7 @@ func main() {
 	}
 
 	client := omniroute.NewClient(cfg.BaseURL, cfg.APIKey, httpClient)
-	modelFilter := omniroute.NewModelFilter(cfg.ComboName)
+	modelFilter := omniroute.NewModelFilter(cfg.ComboName).WithMinContext(cfg.MinContextLength)
 	coordinator := omniroute.NewSyncCoordinator(client, modelFilter)
 
 	printBanner(cfg)
@@ -101,6 +101,11 @@ func printBanner(cfg *config.Config) {
 	fmt.Printf(" API Key     : %s\n", maskedKey)
 	fmt.Printf(" Combo Name  : %s\n", cfg.ComboName)
 	fmt.Printf(" Strategy    : %s\n", cfg.Strategy)
+	if cfg.MinContextLength > 0 {
+		fmt.Printf(" Min Context : %d tokens\n", cfg.MinContextLength)
+	} else {
+		fmt.Println(" Min Context : disabled")
+	}
 	fmt.Printf(" Timeout     : %v\n", cfg.Timeout)
 	fmt.Printf(" Dry Run     : %t\n", cfg.DryRun)
 	fmt.Printf(" Verbose     : %t\n", cfg.Verbose)

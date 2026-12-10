@@ -113,3 +113,54 @@ func TestModelTestResponse_Unmarshal(t *testing.T) {
 		t.Errorf("unexpected error response: %+v", errResp)
 	}
 }
+
+func TestModelEntry_UnmarshalContextLengthVariants(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want int64
+	}{
+		{
+			name: "standard context_length",
+			raw:  `{"id":"m1","context_length":131072}`,
+			want: 131072,
+		},
+		{
+			name: "camelCase contextLength",
+			raw:  `{"id":"m2","contextLength":200000}`,
+			want: 200000,
+		},
+		{
+			name: "snake_case context_window",
+			raw:  `{"id":"m3","context_window":65536}`,
+			want: 65536,
+		},
+		{
+			name: "camelCase contextWindow as string",
+			raw:  `{"id":"m4","contextWindow":"32768"}`,
+			want: 32768,
+		},
+		{
+			name: "max_context_tokens",
+			raw:  `{"id":"m5","max_context_tokens":1048576}`,
+			want: 1048576,
+		},
+		{
+			name: "missing context defaults to 0",
+			raw:  `{"id":"m6"}`,
+			want: 0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var entry ModelEntry
+			if err := json.Unmarshal([]byte(tt.raw), &entry); err != nil {
+				t.Fatalf("unexpected unmarshal error: %v", err)
+			}
+			if entry.ContextLength != tt.want {
+				t.Errorf("expected ContextLength=%d, got %d", tt.want, entry.ContextLength)
+			}
+		})
+	}
+}

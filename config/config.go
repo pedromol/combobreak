@@ -5,20 +5,25 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
 
+// DefaultMinContextLength is the default minimum context window (128k tokens)
+const DefaultMinContextLength int64 = 131072
+
 // Config holds the runtime configuration for combobreak
 type Config struct {
-	BaseURL   string
-	APIKey    string
-	ComboName string
-	Strategy  string
-	DryRun    bool
-	Verbose   bool
-	Interval  time.Duration
-	Timeout   time.Duration
+	BaseURL          string
+	APIKey           string
+	ComboName        string
+	Strategy         string
+	DryRun           bool
+	Verbose          bool
+	Interval         time.Duration
+	Timeout          time.Duration
+	MinContextLength int64
 }
 
 // LoadFromEnvAndFlags loads configurations prioritizing flags, then environment variables, with fallback defaults
@@ -35,12 +40,22 @@ func LoadFromEnvAndFlags(args []string) (*Config, error) {
 		}
 	}
 
+	defaultMinContext := DefaultMinContextLength
+	if envMinCtx := os.Getenv("MIN_CONTEXT_LENGTH"); envMinCtx != "" {
+		parsed, err := strconv.ParseInt(strings.TrimSpace(envMinCtx), 10, 64)
+		if err != nil || parsed < 0 {
+			return nil, fmt.Errorf("invalid MIN_CONTEXT_LENGTH %q: must be a non-negative integer", envMinCtx)
+		}
+		defaultMinContext = parsed
+	}
+
 	cfg := &Config{
-		BaseURL:   getEnvOrDefault("OMNIROUTE_BASE_URL", "http://localhost:20128"),
-		APIKey:    os.Getenv("OMNIROUTE_API_KEY"),
-		ComboName: getEnvOrDefault("COMBO_NAME", "combobreak"),
-		Strategy:  getEnvOrDefault("COMBO_STRATEGY", "context-optimized"),
-		Timeout:   defaultTimeout,
+		BaseURL:          getEnvOrDefault("OMNIROUTE_BASE_URL", "http://localhost:20128"),
+		APIKey:           os.Getenv("OMNIROUTE_API_KEY"),
+		ComboName:        getEnvOrDefault("COMBO_NAME", "combobreak"),
+		Strategy:         getEnvOrDefault("COMBO_STRATEGY", "context-optimized"),
+		Timeout:          defaultTimeout,
+		MinContextLength: defaultMinContext,
 	}
 
 	fs := flag.NewFlagSet("combobreak", flag.ContinueOnError)
@@ -52,9 +67,14 @@ func LoadFromEnvAndFlags(args []string) (*Config, error) {
 	fs.BoolVar(&cfg.Verbose, "verbose", false, "Enable verbose logging of model evaluations")
 	fs.DurationVar(&cfg.Interval, "interval", 0, "Periodic sync interval (e.g. 1h, 30m). If 0, runs once and exits")
 	fs.DurationVar(&cfg.Timeout, "timeout", cfg.Timeout, "HTTP client timeout (env: OMNIROUTE_TIMEOUT)")
+	fs.Int64Var(&cfg.MinContextLength, "min-context", cfg.MinContextLength, "Minimum context window in tokens (0 to disable; env: MIN_CONTEXT_LENGTH)")
 
 	if err := fs.Parse(args); err != nil {
 		return nil, err
+	}
+
+	if cfg.MinContextLength < 0 {
+		return nil, fmt.Errorf("min-context must be non-negative, got %d", cfg.MinContextLength)
 	}
 
 	cfg.BaseURL = strings.TrimRight(cfg.BaseURL, "/")

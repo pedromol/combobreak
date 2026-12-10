@@ -34,6 +34,54 @@ func TestLoadFromEnvAndFlags(t *testing.T) {
 	if cfg.Timeout != 60*time.Second {
 		t.Errorf("expected default timeout 60s, got %v", cfg.Timeout)
 	}
+	if cfg.MinContextLength != DefaultMinContextLength {
+		t.Errorf("expected default min context %d, got %d", DefaultMinContextLength, cfg.MinContextLength)
+	}
+}
+
+func TestLoadFromEnvAndFlags_MinContext(t *testing.T) {
+	_ = os.Setenv("MIN_CONTEXT_LENGTH", "65536")
+	defer func() {
+		_ = os.Unsetenv("MIN_CONTEXT_LENGTH")
+	}()
+
+	cfg, err := LoadFromEnvAndFlags([]string{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.MinContextLength != 65536 {
+		t.Errorf("expected MinContextLength 65536 from env, got %d", cfg.MinContextLength)
+	}
+
+	// Flag overrides env (including 0 to disable)
+	cfgFlag, err := LoadFromEnvAndFlags([]string{"-min-context", "0"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfgFlag.MinContextLength != 0 {
+		t.Errorf("expected MinContextLength 0 from flag override, got %d", cfgFlag.MinContextLength)
+	}
+}
+
+func TestLoadFromEnvAndFlags_InvalidMinContext(t *testing.T) {
+	_ = os.Setenv("MIN_CONTEXT_LENGTH", "not-a-number")
+	defer func() {
+		_ = os.Unsetenv("MIN_CONTEXT_LENGTH")
+	}()
+
+	if _, err := LoadFromEnvAndFlags([]string{}); err == nil {
+		t.Fatal("expected error for invalid MIN_CONTEXT_LENGTH, got nil")
+	}
+
+	_ = os.Setenv("MIN_CONTEXT_LENGTH", "-100")
+	if _, err := LoadFromEnvAndFlags([]string{}); err == nil {
+		t.Fatal("expected error for negative MIN_CONTEXT_LENGTH, got nil")
+	}
+
+	_ = os.Unsetenv("MIN_CONTEXT_LENGTH")
+	if _, err := LoadFromEnvAndFlags([]string{"-min-context", "-1"}); err == nil {
+		t.Fatal("expected error for negative -min-context flag, got nil")
+	}
 }
 
 func TestLoadFromEnvAndFlags_EnvTimeout(t *testing.T) {

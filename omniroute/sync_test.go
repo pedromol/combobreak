@@ -433,3 +433,144 @@ func TestSyncCoordinator_RemovesFailedExistingModel(t *testing.T) {
 		t.Errorf("expected 2 incremental PUT calls to combo, got %d", comboUpdated)
 	}
 }
+
+func TestSyncCoordinator_MinContextFilterPruneAndSort(t *testing.T) {
+	var (
+		lastSavedModels []ComboStep
+		testedModels    []string
+	)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/models":
+			resp := ModelListResponse{
+				Data: []ModelEntry{
+					{
+						ID:            "prov-a/tiny-existing",
+						ContextLength: 8192,
+						Capabilities: &ModelCapabilities{
+							ToolCalling: boolPtr(true),
+							Reasoning:   boolPtr(true),
+						},
+					},
+					{
+						ID:            "prov-a/small-new",
+						ContextLength: 32768,
+						Capabilities: &ModelCapabilities{
+							ToolCalling: boolPtr(true),
+							Reasoning:   boolPtr(true),
+						},
+					},
+					{
+						ID:            "prov-a/medium-128k",
+						ContextLength: 131072,
+						Capabilities: &ModelCapabilities{
+							ToolCalling: boolPtr(true),
+							Reasoning:   boolPtr(true),
+						},
+					},
+					{
+						ID:            "prov-a/huge-1m",
+						ContextLength: 1048576,
+						Capabilities: &ModelCapabilities{
+							ToolCalling: boolPtr(true),
+							Reasoning:   boolPtr(true),
+						},
+					},
+					{
+						ID:            "prov-a/unknown-ctx",
+						ContextLength: 0,
+						Capabilities: &ModelCapabilities{
+							ToolCalling: boolPtr(true),
+							Reasoning:   boolPtr(true),
+						},
+					},
+				},
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+
+		case r.Method == http.MethodPost && r.URL.Path == "/api/providers/test-batch":
+			_ = json.NewEncoder(w).Encode(ProviderTestBatchResponse{
+				Results: []ProviderTestResult{{Provider: "prov-a", Valid: true}},
+			})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/api/synced-available-models":
+			w.WriteHeader(http.StatusOK)
+
+		case r.Method == http.MethodGet && r.URL.Path == "/api/provider-models":
+			_ = json.NewEncoder(w).Encode(ProviderModelsResponse{
+				Models: []ModelEntry{
+					{ID: "small-new"},
+					{ID: "unknown-ctx"},
+					{ID: "medium-128k"},
+					{ID: "huge-1m"},
+				},
+			})
+
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/provider-models":
+			w.WriteHeader(http.StatusOK)
+
+		case r.Method == http.MethodPost && r.URL.Path == "/api/models/test":
+			var req ModelTestRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			testedModels = append(testedModels, req.ModelID)
+			_ = json.NewEncoder(w).Encode(ModelTestResponse{Status: "ok"})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/api/combos":
+			_ = json.NewEncoder(w).Encode([]Combo{
+				{
+					ID:   "combobreak",
+					Name: "combobreak",
+					Models: []ComboStep{
+						{Model: "tiny-existing", ProviderID: "prov-a"},
+						{Model: "medium-128k", ProviderID: "prov-a"},
+					},
+				},
+			})
+
+		case r.Method == http.MethodPut && r.URL.Path == "/api/combos/combobreak":
+			var c Combo
+			_ = json.NewDecoder(r.Body).Decode(&c)
+			lastSavedModels = c.Models
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	client := NewClient(ts.URL, "test-key", ts.Client())
+	client.RetryBaseDelay = 5 * time.Millisecond
+	filter := NewModelFilter("combobreak").WithMinContext(131072)
+	coordinator := NewSyncCoordinator(client, filter)
+
+	report, err := coordinator.Sync(context.Background(), "combobreak", "context-optimized", false, true)
+	if err != nil {
+		t.Fatalf("unexpected sync error: %v", err)
+	}
+
+	// small-new (32k) must not have been tested at all
+	for _, id := range testedModels {
+		if id == "small-new" {
+			t.Errorf("small-new should have been filtered out before testing")
+		}
+	}
+
+	// Final combo should have pruned tiny-existing (8k) and sorted: huge-1m (1M), medium-128k (128k), unknown-ctx (0)
+	wantOrder := []string{"huge-1m", "medium-128k", "unknown-ctx"}
+	if len(lastSavedModels) != len(wantOrder) {
+		t.Fatalf("expected %d models in final combo, got %d: %+v", len(wantOrder), len(lastSavedModels), lastSavedModels)
+	}
+	for i, want := range wantOrder {
+		if lastSavedModels[i].Model != want {
+			t.Errorf("position %d: expected %q, got %q (full: %+v)", i, want, lastSavedModels[i].Model, lastSavedModels)
+		}
+	}
+	if len(report.ModelsApproved) != len(wantOrder) {
+		t.Errorf("expected %d approved models in report, got %d", len(wantOrder), len(report.ModelsApproved))
+	}
+}

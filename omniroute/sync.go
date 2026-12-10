@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"sort"
 	"strings"
 )
 
@@ -41,8 +42,9 @@ func (sc *SyncCoordinator) Sync(ctx context.Context, comboName, strategy string,
 		Action: "none",
 	}
 
-	// 1. Fetch catalog from /v1/models to build capability index
+	// 1. Fetch catalog from /v1/models to build capability & context index
 	catalogMap := make(map[string]ModelEntry)
+	contextMap := make(map[string]int64)
 	catalogModels, err := sc.Client.GetModels(ctx)
 	if err != nil {
 		log.Printf("[WARN] Unable to fetch /v1/models catalog (%v); capability checks will rely on provider metadata.", err)
@@ -50,12 +52,21 @@ func (sc *SyncCoordinator) Sync(ctx context.Context, comboName, strategy string,
 		for _, m := range catalogModels {
 			idLower := strings.ToLower(m.ID)
 			catalogMap[idLower] = m
+			if m.ContextLength > 0 {
+				contextMap[idLower] = m.ContextLength
+			}
 			if idx := strings.LastIndex(idLower, "/"); idx >= 0 {
-				catalogMap[idLower[idx+1:]] = m
+				shortID := idLower[idx+1:]
+				catalogMap[shortID] = m
+				if m.ContextLength > 0 {
+					if _, exists := contextMap[shortID]; !exists {
+						contextMap[shortID] = m.ContextLength
+					}
+				}
 			}
 		}
 		if verbose {
-			log.Printf("[DEBUG] Indexed %d models from /v1/models catalog for capability validation.", len(catalogModels))
+			log.Printf("[DEBUG] Indexed %d models from /v1/models catalog for capability and context validation.", len(catalogModels))
 		}
 	}
 
@@ -111,10 +122,17 @@ func (sc *SyncCoordinator) Sync(ctx context.Context, comboName, strategy string,
 	}
 
 	saveCombo := func() (string, error) {
+		sortStepsByContext(currentSteps, contextMap)
+
 		if dryRun {
 			log.Printf("[INFO] [DRY RUN] Would update combo %q with %d models.", comboName, len(currentSteps))
 			for i, step := range currentSteps {
-				log.Printf("   [%02d] %s (provider: %s)", i+1, step.Model, step.ProviderID)
+				ctxLen := lookupContextLength(contextMap, step.ProviderID, step.Model)
+				if ctxLen > 0 {
+					log.Printf("   [%02d] %s (provider: %s, context: %d)", i+1, step.Model, step.ProviderID, ctxLen)
+				} else {
+					log.Printf("   [%02d] %s (provider: %s)", i+1, step.Model, step.ProviderID)
+				}
 			}
 			return "dry-run", nil
 		}
@@ -175,6 +193,25 @@ func (sc *SyncCoordinator) Sync(ctx context.Context, comboName, strategy string,
 		return "", fmt.Errorf("failed to create combo %q: %w", comboName, createErr)
 	}
 
+	minContext := int64(0)
+	if sc.Filter != nil {
+		minContext = sc.Filter.MinContextLength
+	}
+
+	// Prune existing combo models whose known context length is below the minimum threshold
+	if comboExists && minContext > 0 && len(currentSteps) > 0 {
+		if pruned, removed := pruneLowContextSteps(currentSteps, contextMap, minContext, comboName); removed {
+			currentSteps = pruned
+			log.Printf("[INFO] Pruned low-context models from existing combo %q (%d models left). Updating combo in OmniRoute...", comboName, len(currentSteps))
+			act, saveErr := saveCombo()
+			if saveErr != nil {
+				log.Printf("[ERROR] Failed to update combo after pruning low-context models: %v", saveErr)
+			} else {
+				report.Action = act
+			}
+		}
+	}
+
 	// 4. Sequential processing of each active provider
 	for _, provider := range activeProviders {
 		if err := ctx.Err(); err != nil {
@@ -195,6 +232,33 @@ func (sc *SyncCoordinator) Sync(ctx context.Context, comboName, strategy string,
 		if err != nil {
 			log.Printf("[ERROR] [%s] Failed to fetch provider models: %v. Skipping provider.", provider, err)
 			continue
+		}
+
+		// Enrich context map with provider-level model metadata
+		for _, m := range providerModelsResp.Models {
+			if m.ContextLength > 0 {
+				idLower := strings.ToLower(strings.TrimSpace(m.ID))
+				if idLower != "" {
+					contextMap[strings.ToLower(provider)+"/"+idLower] = m.ContextLength
+					if _, exists := contextMap[idLower]; !exists {
+						contextMap[idLower] = m.ContextLength
+					}
+				}
+			}
+		}
+
+		// Re-check existing combo steps now that provider-level context metadata is loaded
+		if comboExists && minContext > 0 && len(currentSteps) > 0 {
+			if pruned, removed := pruneLowContextSteps(currentSteps, contextMap, minContext, comboName); removed {
+				currentSteps = pruned
+				log.Printf("[INFO] [%s] Pruned low-context models from combo %q (%d models left). Updating combo in OmniRoute...", provider, comboName, len(currentSteps))
+				act, saveErr := saveCombo()
+				if saveErr != nil {
+					log.Printf("[ERROR] Failed to update combo after pruning low-context models: %v", saveErr)
+				} else {
+					report.Action = act
+				}
+			}
 		}
 
 		// Collect candidate model IDs from models array and modelCompatOverrides
@@ -297,6 +361,17 @@ func (sc *SyncCoordinator) Sync(ctx context.Context, comboName, strategy string,
 		}
 	}
 
+	reordered := sortStepsByContext(currentSteps, contextMap)
+	if !dryRun && reordered && comboExists && len(currentSteps) > 0 {
+		log.Printf("[INFO] Reordered combo %q models by context length (largest first). Updating combo in OmniRoute...", comboName)
+		act, saveErr := saveCombo()
+		if saveErr != nil {
+			log.Printf("[ERROR] Failed to update combo after reordering: %v", saveErr)
+		} else {
+			report.Action = act
+		}
+	}
+
 	report.ModelsApproved = currentSteps
 	log.Printf("[INFO] Validation finished: %d tested, %d approved in combo, %d failed.",
 		report.TotalModelsTested, len(report.ModelsApproved), len(report.ModelsFailed))
@@ -349,7 +424,77 @@ func removeStep(steps []ComboStep, provider, model string) ([]ComboStep, bool) {
 	return remaining, removed
 }
 
-// extractCandidateModels collects models from provider response and filters by tool calling & reasoning
+// lookupContextLength resolves the known context window for a provider/model pair
+func lookupContextLength(contextMap map[string]int64, provider, modelID string) int64 {
+	idLower := strings.ToLower(strings.TrimSpace(modelID))
+	if idLower == "" {
+		return 0
+	}
+	if provider != "" {
+		if ctxLen, ok := contextMap[strings.ToLower(provider)+"/"+idLower]; ok && ctxLen > 0 {
+			return ctxLen
+		}
+	}
+	if ctxLen, ok := contextMap[idLower]; ok && ctxLen > 0 {
+		return ctxLen
+	}
+	if idx := strings.LastIndex(idLower, "/"); idx >= 0 {
+		if ctxLen, ok := contextMap[idLower[idx+1:]]; ok && ctxLen > 0 {
+			return ctxLen
+		}
+	}
+	return 0
+}
+
+// sortStepsByContext orders combo steps from largest to smallest known context window.
+// Models without context metadata (0) are placed after models with known context.
+// Returns true if the slice order changed.
+func sortStepsByContext(steps []ComboStep, contextMap map[string]int64) bool {
+	if len(steps) < 2 {
+		return false
+	}
+
+	before := make([]string, len(steps))
+	for i, s := range steps {
+		before[i] = s.ProviderID + "/" + s.Model
+	}
+
+	sort.SliceStable(steps, func(i, j int) bool {
+		ctxI := lookupContextLength(contextMap, steps[i].ProviderID, steps[i].Model)
+		ctxJ := lookupContextLength(contextMap, steps[j].ProviderID, steps[j].Model)
+		return ctxI > ctxJ
+	})
+
+	for i, s := range steps {
+		if before[i] != s.ProviderID+"/"+s.Model {
+			return true
+		}
+	}
+	return false
+}
+
+// pruneLowContextSteps removes steps whose known context window is strictly below minContext.
+func pruneLowContextSteps(steps []ComboStep, contextMap map[string]int64, minContext int64, comboName string) ([]ComboStep, bool) {
+	if minContext <= 0 || len(steps) == 0 {
+		return steps, false
+	}
+
+	var kept []ComboStep
+	removed := false
+	for _, s := range steps {
+		ctxLen := lookupContextLength(contextMap, s.ProviderID, s.Model)
+		if ctxLen > 0 && ctxLen < minContext {
+			log.Printf("[WARN] Removing existing model %q (provider: %s) from combo %q: context_length=%d < min=%d",
+				s.Model, s.ProviderID, comboName, ctxLen, minContext)
+			removed = true
+			continue
+		}
+		kept = append(kept, s)
+	}
+	return kept, removed
+}
+
+// extractCandidateModels collects models from provider response and filters by tool calling, reasoning, and min context
 func (sc *SyncCoordinator) extractCandidateModels(
 	provider string,
 	resp *ProviderModelsResponse,
@@ -375,23 +520,54 @@ func (sc *SyncCoordinator) extractCandidateModels(
 			return
 		}
 
-		// Resolve capabilities
+		// Resolve capabilities and context length from entry or catalog
 		var caps *ModelCapabilities
-		if entry != nil && entry.Capabilities != nil {
-			caps = entry.Capabilities
-		} else if catEntry, found := catalog[idLower]; found && catEntry.Capabilities != nil {
-			caps = catEntry.Capabilities
-		} else if catEntry, found := catalog[strings.ToLower(provider+"/"+idTrimmed)]; found && catEntry.Capabilities != nil {
-			caps = catEntry.Capabilities
+		var ctxLen int64
+
+		if entry != nil {
+			if entry.Capabilities != nil {
+				caps = entry.Capabilities
+			}
+			if entry.ContextLength > 0 {
+				ctxLen = entry.ContextLength
+			}
+		}
+
+		if catEntry, found := catalog[strings.ToLower(provider+"/"+idTrimmed)]; found {
+			if caps == nil && catEntry.Capabilities != nil {
+				caps = catEntry.Capabilities
+			}
+			if ctxLen <= 0 && catEntry.ContextLength > 0 {
+				ctxLen = catEntry.ContextLength
+			}
+		}
+		if catEntry, found := catalog[idLower]; found {
+			if caps == nil && catEntry.Capabilities != nil {
+				caps = catEntry.Capabilities
+			}
+			if ctxLen <= 0 && catEntry.ContextLength > 0 {
+				ctxLen = catEntry.ContextLength
+			}
+		}
+		if idx := strings.LastIndex(idLower, "/"); idx >= 0 {
+			if catEntry, found := catalog[idLower[idx+1:]]; found {
+				if caps == nil && catEntry.Capabilities != nil {
+					caps = catEntry.Capabilities
+				}
+				if ctxLen <= 0 && catEntry.ContextLength > 0 {
+					ctxLen = catEntry.ContextLength
+				}
+			}
 		}
 
 		m := ModelEntry{
-			ID:           idTrimmed,
-			Capabilities: caps,
+			ID:            idTrimmed,
+			Capabilities:  caps,
+			ContextLength: ctxLen,
 		}
 
 		// Verify tool calling and reasoning capabilities when available
-		if caps != nil {
+		if caps != nil && sc.Filter != nil {
 			hasTools := sc.Filter.HasToolCalling(&m)
 			hasReason := sc.Filter.HasReasoning(&m)
 			if !hasTools || !hasReason {
@@ -400,6 +576,14 @@ func (sc *SyncCoordinator) extractCandidateModels(
 				}
 				return
 			}
+		}
+
+		// Verify minimum context window when context metadata is available
+		if sc.Filter != nil && !sc.Filter.MeetsMinContext(&m) {
+			if verbose {
+				log.Printf("[DEBUG] [%s] Excluding %q: context_length=%d < min=%d", provider, idTrimmed, m.ContextLength, sc.Filter.MinContextLength)
+			}
+			return
 		}
 
 		candidates = append(candidates, m)

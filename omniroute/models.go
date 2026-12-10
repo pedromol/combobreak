@@ -27,6 +27,62 @@ type ModelEntry struct {
 	Pricing         *ModelPricing      `json:"pricing,omitempty"`
 }
 
+// UnmarshalJSON parses ModelEntry and resolves alternative context window field names
+func (m *ModelEntry) UnmarshalJSON(data []byte) error {
+	type modelEntryAlias ModelEntry
+	var alias modelEntryAlias
+	if err := json.Unmarshal(data, &alias); err != nil {
+		return err
+	}
+	*m = ModelEntry(alias)
+
+	if m.ContextLength <= 0 {
+		var extra struct {
+			ContextLengthCamel any `json:"contextLength,omitempty"`
+			ContextWindow      any `json:"context_window,omitempty"`
+			ContextWindowCamel any `json:"contextWindow,omitempty"`
+			MaxContextTokens   any `json:"max_context_tokens,omitempty"`
+		}
+		if err := json.Unmarshal(data, &extra); err == nil {
+			for _, candidate := range []any{
+				extra.ContextLengthCamel,
+				extra.ContextWindow,
+				extra.ContextWindowCamel,
+				extra.MaxContextTokens,
+			} {
+				if v, ok := toInt64(candidate); ok && v > 0 {
+					m.ContextLength = v
+					break
+				}
+			}
+		}
+	}
+
+	return nil
+}
+
+func toInt64(val any) (int64, bool) {
+	if val == nil {
+		return 0, false
+	}
+	switch v := val.(type) {
+	case float64:
+		return int64(v), true
+	case int64:
+		return v, true
+	case int:
+		return int64(v), true
+	case string:
+		if i, err := strconv.ParseInt(v, 10, 64); err == nil {
+			return i, true
+		}
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			return int64(f), true
+		}
+	}
+	return 0, false
+}
+
 // ModelCapabilities captures model features
 type ModelCapabilities struct {
 	ToolCalling      *bool `json:"tool_calling,omitempty"`
@@ -104,11 +160,11 @@ func toFloat64(val any) (float64, bool) {
 
 // ComboStep represents an item in the combo models array
 type ComboStep struct {
-	Kind                         string   `json:"kind,omitempty"`
-	Model                        string   `json:"model"`
-	ProviderID                   string   `json:"providerId,omitempty"`
-	ConnectionID                 string   `json:"connectionId,omitempty"`
-	Weight                       *float64 `json:"weight,omitempty"`
+	Kind                          string   `json:"kind,omitempty"`
+	Model                         string   `json:"model"`
+	ProviderID                    string   `json:"providerId,omitempty"`
+	ConnectionID                  string   `json:"connectionId,omitempty"`
+	Weight                        *float64 `json:"weight,omitempty"`
 	FallbackOnlyOnQuotaExhaustion *bool    `json:"fallbackOnlyOnQuotaExhaustion,omitempty"`
 }
 
@@ -251,4 +307,3 @@ type ModelTestResponse struct {
 	Error        string `json:"error,omitempty"`
 	StatusCode   int    `json:"statusCode,omitempty"`
 }
-

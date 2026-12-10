@@ -8,6 +8,7 @@ O **Combobreak**:
    - **Capacidade de Tool Calling**: suporte nativo a ferramentas/funções (`tool_calling`, `tools`, `function_calling`).
    - **Capacidade de Reasoning**: suporte a raciocínio/pensamento profundo (`reasoning`, `thinking`, `supportsThinking`, `effort_tiers`).
    - **Modelo Free**: indicado como gratuito no nome/ID/root (ex: `:free`, `-free`) ou no custo informado (`pricing.input = 0` e `pricing.output = 0`, ou `is_free = true`).
+   - **Contexto Mínimo**: janela de contexto mínima configurável (padrão `131072` / 128k tokens; modelos sem metadado de contexto são mantidos). Os modelos aprovados no combo são ordenados do maior para o menor contexto.
 3. Consulta e atualiza/cria o combo chamado **`combobreak`** na API `/api/combos` com os modelos filtrados.
 
 ---
@@ -22,6 +23,7 @@ A aplicação aceita variáveis de ambiente e flags de linha de comando:
 | `OMNIROUTE_API_KEY` | `-api-key` | *(vazio)* | Token/chave de autorização Bearer do OmniRoute |
 | `COMBO_NAME` | `-combo-name` | `combobreak` | Nome do combo criado ou atualizado |
 | `COMBO_STRATEGY` | `-strategy` | `context-optimized` | Estratégia de roteamento do combo (`context-optimized`, `priority`, `round-robin`, etc.) |
+| `MIN_CONTEXT_LENGTH` | `-min-context` | `131072` | Janela de contexto mínima em tokens (`0` desativa o filtro) |
 | — | `-dry-run` | `false` | Apenas simula e lista os modelos que seriam adicionados |
 | — | `-verbose` | `false` | Exibe logs detalhados de avaliação de cada modelo |
 | — | `-interval` | `0` *(executa uma vez)* | Intervalo de sincronização contínua (ex: `30m`, `1h`) |
