@@ -20,8 +20,9 @@ type SyncReport struct {
 
 // SyncCoordinator orchestrates provider testing, model testing, and combo upserts
 type SyncCoordinator struct {
-	Client *Client
-	Filter *ModelFilter
+	Client      *Client
+	Filter      *ModelFilter
+	ProbeTokens int
 }
 
 // NewSyncCoordinator creates a new coordinator
@@ -30,6 +31,13 @@ func NewSyncCoordinator(client *Client, filter *ModelFilter) *SyncCoordinator {
 		Client: client,
 		Filter: filter,
 	}
+}
+
+// WithProbeTokens configures the approximate input token count for the secondary
+// /v1/chat/completions probe after /api/models/test succeeds (0 disables the probe).
+func (sc *SyncCoordinator) WithProbeTokens(probeTokens int) *SyncCoordinator {
+	sc.ProbeTokens = probeTokens
+	return sc
 }
 
 // Sync runs the full dynamic synchronization pipeline
@@ -314,6 +322,21 @@ func (sc *SyncCoordinator) Sync(ctx context.Context, comboName, strategy string,
 					}
 				}
 				continue
+			}
+
+			if testResp.Status == "ok" && sc.ProbeTokens > 0 {
+				log.Printf("[INFO] [%s] Probing model %q with ~%d tokens via POST /v1/chat/completions...", provider, modelID, sc.ProbeTokens)
+				probeResp, probeErr := sc.Client.ProbeModelChat(ctx, provider, modelID, sc.ProbeTokens)
+				if probeErr != nil {
+					testResp = &ModelTestResponse{
+						Status: "error",
+						Error:  fmt.Sprintf("chat probe transport error: %v", probeErr),
+					}
+				} else if probeResp.Status != "ok" {
+					testResp = probeResp
+				} else {
+					log.Printf("[INFO] [%s] Model %q PASSED ~%d-token chat probe (latency: %dms)", provider, modelID, sc.ProbeTokens, probeResp.LatencyMs)
+				}
 			}
 
 			if testResp.Status == "ok" {

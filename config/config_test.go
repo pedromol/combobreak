@@ -37,6 +37,41 @@ func TestLoadFromEnvAndFlags(t *testing.T) {
 	if cfg.MinContextLength != DefaultMinContextLength {
 		t.Errorf("expected default min context %d, got %d", DefaultMinContextLength, cfg.MinContextLength)
 	}
+	if cfg.ProbeTokens != DefaultProbeTokens {
+		t.Errorf("expected default probe tokens %d, got %d", DefaultProbeTokens, cfg.ProbeTokens)
+	}
+}
+
+func TestLoadFromEnvAndFlags_ProbeTokens(t *testing.T) {
+	_ = os.Setenv("TEST_PROBE_TOKENS", "4096")
+	defer func() {
+		_ = os.Unsetenv("TEST_PROBE_TOKENS")
+	}()
+
+	cfg, err := LoadFromEnvAndFlags([]string{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.ProbeTokens != 4096 {
+		t.Errorf("expected ProbeTokens 4096 from env, got %d", cfg.ProbeTokens)
+	}
+
+	cfgFlag, err := LoadFromEnvAndFlags([]string{"-probe-tokens", "0"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfgFlag.ProbeTokens != 0 {
+		t.Errorf("expected ProbeTokens 0 from flag override, got %d", cfgFlag.ProbeTokens)
+	}
+
+	_ = os.Setenv("TEST_PROBE_TOKENS", "-5")
+	if _, err := LoadFromEnvAndFlags([]string{}); err == nil {
+		t.Fatal("expected error for negative TEST_PROBE_TOKENS, got nil")
+	}
+	_ = os.Unsetenv("TEST_PROBE_TOKENS")
+	if _, err := LoadFromEnvAndFlags([]string{"-probe-tokens", "-1"}); err == nil {
+		t.Fatal("expected error for negative -probe-tokens flag, got nil")
+	}
 }
 
 func TestLoadFromEnvAndFlags_MinContext(t *testing.T) {

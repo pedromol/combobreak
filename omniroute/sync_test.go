@@ -686,3 +686,131 @@ func TestSyncCoordinator_DeduplicatePruneCapabilitiesAndPrefixMatch(t *testing.T
 		t.Errorf("expected 1 approved model in report, got %d", len(report.ModelsApproved))
 	}
 }
+
+func TestSyncCoordinator_ChatProbeRejectsPaidBalanceAndEmpty(t *testing.T) {
+	var (
+		lastSavedModels []ComboStep
+		hiddenModels    []string
+		probedModels    []string
+	)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/models":
+			_ = json.NewEncoder(w).Encode(ModelListResponse{Data: []ModelEntry{}})
+
+		case r.Method == http.MethodPost && r.URL.Path == "/api/providers/test-batch":
+			_ = json.NewEncoder(w).Encode(ProviderTestBatchResponse{
+				Results: []ProviderTestResult{{Provider: "pollinations", Valid: true}},
+			})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/api/synced-available-models":
+			w.WriteHeader(http.StatusOK)
+
+		case r.Method == http.MethodGet && r.URL.Path == "/api/provider-models":
+			_ = json.NewEncoder(w).Encode(ProviderModelsResponse{
+				Models: []ModelEntry{
+					{ID: "openai/gpt-oss-20b"},
+					{ID: "empty-output-model"},
+					{ID: "truly-free-model"},
+				},
+			})
+
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/provider-models":
+			if mid := r.URL.Query().Get("modelId"); mid != "" {
+				hiddenModels = append(hiddenModels, mid)
+			}
+			w.WriteHeader(http.StatusOK)
+
+		case r.Method == http.MethodPost && r.URL.Path == "/api/models/test":
+			// All three pass the tiny 5-token ping test
+			_ = json.NewEncoder(w).Encode(ModelTestResponse{Status: "ok", LatencyMs: 120, ResponseText: "pong"})
+
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/chat/completions":
+			var req ChatCompletionRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Fatalf("failed to decode chat probe request: %v", err)
+			}
+			probedModels = append(probedModels, req.Model)
+
+			// Verify substantial padding was sent (~4096 tokens -> >= 15000 chars)
+			if len(req.Messages) < 2 || len(req.Messages[0].Content) < 15000 {
+				t.Errorf("expected padded system prompt for %s, got len=%d", req.Model, len(req.Messages[0].Content))
+			}
+
+			switch req.Model {
+			case "pollinations/openai/gpt-oss-20b":
+				// Simulate Pollinations returning HTTP 200 with paid-balance notice in content
+				_ = json.NewEncoder(w).Encode(ChatCompletionResponse{
+					Choices: []ChatCompletionChoice{{
+						Message: ChatMessage{
+							Role:    "assistant",
+							Content: "This model uses the paid balance only. This request needs about $0.0029 available. That is more than your paid balance.",
+						},
+					}},
+				})
+			case "pollinations/empty-output-model":
+				_ = json.NewEncoder(w).Encode(ChatCompletionResponse{
+					Choices: []ChatCompletionChoice{{
+						Message: ChatMessage{Role: "assistant", Content: ""},
+					}},
+				})
+			case "pollinations/truly-free-model":
+				_ = json.NewEncoder(w).Encode(ChatCompletionResponse{
+					Choices: []ChatCompletionChoice{{
+						Message: ChatMessage{Role: "assistant", Content: "pong"},
+					}},
+				})
+			default:
+				w.WriteHeader(http.StatusBadRequest)
+			}
+
+		case r.Method == http.MethodGet && r.URL.Path == "/api/combos":
+			_ = json.NewEncoder(w).Encode([]Combo{
+				{
+					ID:   "combobreak",
+					Name: "combobreak",
+					Models: []ComboStep{
+						{Model: "openai/gpt-oss-20b", ProviderID: "pollinations"},
+					},
+				},
+			})
+
+		case r.Method == http.MethodPut && r.URL.Path == "/api/combos/combobreak":
+			var c Combo
+			_ = json.NewDecoder(r.Body).Decode(&c)
+			lastSavedModels = c.Models
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	client := NewClient(ts.URL, "test-key", ts.Client())
+	client.RetryBaseDelay = 5 * time.Millisecond
+	filter := NewModelFilter("combobreak")
+	coordinator := NewSyncCoordinator(client, filter).WithProbeTokens(4096)
+
+	report, err := coordinator.Sync(context.Background(), "combobreak", "context-optimized", false, true)
+	if err != nil {
+		t.Fatalf("unexpected sync error: %v", err)
+	}
+
+	if len(probedModels) != 3 {
+		t.Errorf("expected 3 chat probes, got %d: %+v", len(probedModels), probedModels)
+	}
+	if len(hiddenModels) != 2 {
+		t.Errorf("expected 2 failed models hidden, got %d: %+v", len(hiddenModels), hiddenModels)
+	}
+	if len(lastSavedModels) != 1 || lastSavedModels[0].Model != "truly-free-model" {
+		t.Fatalf("expected only truly-free-model in final combo, got: %+v", lastSavedModels)
+	}
+	if len(report.ModelsApproved) != 1 || len(report.ModelsFailed) != 2 {
+		t.Errorf("expected 1 approved and 2 failed, got approved=%d failed=%d", len(report.ModelsApproved), len(report.ModelsFailed))
+	}
+}

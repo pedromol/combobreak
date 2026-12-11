@@ -26,7 +26,7 @@ func main() {
 
 	client := omniroute.NewClient(cfg.BaseURL, cfg.APIKey, httpClient)
 	modelFilter := omniroute.NewModelFilter(cfg.ComboName).WithMinContext(cfg.MinContextLength)
-	coordinator := omniroute.NewSyncCoordinator(client, modelFilter)
+	coordinator := omniroute.NewSyncCoordinator(client, modelFilter).WithProbeTokens(cfg.ProbeTokens)
 
 	printBanner(cfg)
 
@@ -105,6 +105,11 @@ func printBanner(cfg *config.Config) {
 		fmt.Printf(" Min Context : %d tokens\n", cfg.MinContextLength)
 	} else {
 		fmt.Println(" Min Context : disabled")
+	}
+	if cfg.ProbeTokens > 0 {
+		fmt.Printf(" Probe Tokens: ~%d tokens (/v1/chat/completions)\n", cfg.ProbeTokens)
+	} else {
+		fmt.Println(" Probe Tokens: disabled")
 	}
 	fmt.Printf(" Timeout     : %v\n", cfg.Timeout)
 	fmt.Printf(" Dry Run     : %t\n", cfg.DryRun)

@@ -13,6 +13,9 @@ import (
 // DefaultMinContextLength is the default minimum context window (128k tokens)
 const DefaultMinContextLength int64 = 131072
 
+// DefaultProbeTokens is the default approximate input token size for the chat completion validation probe
+const DefaultProbeTokens int = 8192
+
 // Config holds the runtime configuration for combobreak
 type Config struct {
 	BaseURL          string
@@ -24,6 +27,7 @@ type Config struct {
 	Interval         time.Duration
 	Timeout          time.Duration
 	MinContextLength int64
+	ProbeTokens      int
 }
 
 // LoadFromEnvAndFlags loads configurations prioritizing flags, then environment variables, with fallback defaults
@@ -49,6 +53,15 @@ func LoadFromEnvAndFlags(args []string) (*Config, error) {
 		defaultMinContext = parsed
 	}
 
+	defaultProbeTokens := DefaultProbeTokens
+	if envProbe := os.Getenv("TEST_PROBE_TOKENS"); envProbe != "" {
+		parsed, err := strconv.Atoi(strings.TrimSpace(envProbe))
+		if err != nil || parsed < 0 {
+			return nil, fmt.Errorf("invalid TEST_PROBE_TOKENS %q: must be a non-negative integer", envProbe)
+		}
+		defaultProbeTokens = parsed
+	}
+
 	cfg := &Config{
 		BaseURL:          getEnvOrDefault("OMNIROUTE_BASE_URL", "http://localhost:20128"),
 		APIKey:           os.Getenv("OMNIROUTE_API_KEY"),
@@ -56,6 +69,7 @@ func LoadFromEnvAndFlags(args []string) (*Config, error) {
 		Strategy:         getEnvOrDefault("COMBO_STRATEGY", "context-optimized"),
 		Timeout:          defaultTimeout,
 		MinContextLength: defaultMinContext,
+		ProbeTokens:      defaultProbeTokens,
 	}
 
 	fs := flag.NewFlagSet("combobreak", flag.ContinueOnError)
@@ -68,6 +82,7 @@ func LoadFromEnvAndFlags(args []string) (*Config, error) {
 	fs.DurationVar(&cfg.Interval, "interval", 0, "Periodic sync interval (e.g. 1h, 30m). If 0, runs once and exits")
 	fs.DurationVar(&cfg.Timeout, "timeout", cfg.Timeout, "HTTP client timeout (env: OMNIROUTE_TIMEOUT)")
 	fs.Int64Var(&cfg.MinContextLength, "min-context", cfg.MinContextLength, "Minimum context window in tokens (0 to disable; env: MIN_CONTEXT_LENGTH)")
+	fs.IntVar(&cfg.ProbeTokens, "probe-tokens", cfg.ProbeTokens, "Approximate input tokens for /v1/chat/completions balance/context probe (0 to disable; env: TEST_PROBE_TOKENS)")
 
 	if err := fs.Parse(args); err != nil {
 		return nil, err
@@ -75,6 +90,9 @@ func LoadFromEnvAndFlags(args []string) (*Config, error) {
 
 	if cfg.MinContextLength < 0 {
 		return nil, fmt.Errorf("min-context must be non-negative, got %d", cfg.MinContextLength)
+	}
+	if cfg.ProbeTokens < 0 {
+		return nil, fmt.Errorf("probe-tokens must be non-negative, got %d", cfg.ProbeTokens)
 	}
 
 	cfg.BaseURL = strings.TrimRight(cfg.BaseURL, "/")

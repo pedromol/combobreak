@@ -311,3 +311,41 @@ type ModelTestResponse struct {
 	Error        string `json:"error,omitempty"`
 	StatusCode   int    `json:"statusCode,omitempty"`
 }
+
+// ChatMessage represents a single message in a chat completions request or response
+type ChatMessage struct {
+	Role             string `json:"role"`
+	Content          string `json:"content"`
+	ReasoningContent string `json:"reasoning_content,omitempty"`
+}
+
+// ChatCompletionRequest payload for POST /v1/chat/completions
+type ChatCompletionRequest struct {
+	Model       string        `json:"model"`
+	Messages    []ChatMessage `json:"messages"`
+	MaxTokens   int           `json:"max_tokens,omitempty"`
+	Temperature float64       `json:"temperature"`
+	Stream      bool          `json:"stream"`
+}
+
+// ChatCompletionChoice represents one choice in POST /v1/chat/completions response
+type ChatCompletionChoice struct {
+	Index        int         `json:"index"`
+	Message      ChatMessage `json:"message"`
+	FinishReason string      `json:"finish_reason,omitempty"`
+}
+
+// ChatCompletionError represents an API error body returned by /v1/chat/completions
+type ChatCompletionError struct {
+	Message string `json:"message,omitempty"`
+	Type    string `json:"type,omitempty"`
+	Code    any    `json:"code,omitempty"`
+}
+
+// ChatCompletionResponse represents response from POST /v1/chat/completions
+type ChatCompletionResponse struct {
+	ID      string                 `json:"id,omitempty"`
+	Model   string                 `json:"model,omitempty"`
+	Choices []ChatCompletionChoice `json:"choices,omitempty"`
+	Error   *ChatCompletionError   `json:"error,omitempty"`
+}

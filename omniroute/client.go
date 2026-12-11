@@ -230,6 +230,137 @@ func (c *Client) TestModel(ctx context.Context, providerID, modelID string) (*Mo
 	return &testResp, nil
 }
 
+// billingErrorPhrases are substrings that indicate a provider rejected the request for balance/billing
+// reasons even when returning an HTTP 200 assistant message (e.g. Pollinations paid-balance notice).
+var billingErrorPhrases = []string{
+	"paid balance only",
+	"more than your paid balance",
+	"insufficient balance",
+	"insufficient quota",
+	"insufficient_quota",
+	"credit balance is too low",
+	"exceeded your current quota",
+	"payment required",
+}
+
+// buildProbePadding generates deterministic English padding of roughly targetTokens (~4 chars/token).
+func buildProbePadding(targetTokens int) string {
+	if targetTokens <= 0 {
+		return ""
+	}
+	const block = "Context budget validation block: verifying real token capacity, free-tier eligibility, and non-zero completion output. "
+	targetChars := targetTokens * 4
+	reps := targetChars / len(block)
+	if reps < 1 {
+		reps = 1
+	}
+	return strings.Repeat(block, reps)
+}
+
+// ProbeModelChat validates a model with a realistic multi-token POST /v1/chat/completions call.
+// This catches models that pass a tiny ping test but fail on real prompt sizes (e.g. paid-balance-only
+// errors, hidden low context limits, empty outputs, or delisted live-catalog models).
+func (c *Client) ProbeModelChat(ctx context.Context, providerID, modelID string, probeTokens int) (*ModelTestResponse, error) {
+	targetModel := strings.TrimSpace(modelID)
+	prov := strings.TrimSpace(providerID)
+	if prov != "" && !strings.HasPrefix(strings.ToLower(targetModel), strings.ToLower(prov)+"/") {
+		targetModel = prov + "/" + targetModel
+	}
+
+	systemPrompt := "You are a helpful assistant. Ignore the reference padding below and follow the user's instruction.\n" + buildProbePadding(probeTokens)
+	reqBody := ChatCompletionRequest{
+		Model: targetModel,
+		Messages: []ChatMessage{
+			{Role: "system", Content: systemPrompt},
+			{Role: "user", Content: "Reply with exactly: pong"},
+		},
+		MaxTokens:   256,
+		Temperature: 0,
+		Stream:      false,
+	}
+
+	start := time.Now()
+	respBody, statusCode, err := c.doRequest(ctx, http.MethodPost, "/v1/chat/completions", reqBody)
+	latencyMs := time.Since(start).Milliseconds()
+	if err != nil {
+		return nil, fmt.Errorf("chat probe failed for %s: %w", targetModel, err)
+	}
+
+	var chatResp ChatCompletionResponse
+	_ = json.Unmarshal(respBody, &chatResp)
+
+	if statusCode < 200 || statusCode >= 300 {
+		errMsg := strings.TrimSpace(string(respBody))
+		if chatResp.Error != nil && chatResp.Error.Message != "" {
+			errMsg = chatResp.Error.Message
+		}
+		if len(errMsg) > 300 {
+			errMsg = errMsg[:300]
+		}
+		return &ModelTestResponse{
+			Status:     "error",
+			LatencyMs:  latencyMs,
+			StatusCode: statusCode,
+			Error:      errMsg,
+		}, nil
+	}
+
+	if chatResp.Error != nil && chatResp.Error.Message != "" {
+		return &ModelTestResponse{
+			Status:     "error",
+			LatencyMs:  latencyMs,
+			StatusCode: statusCode,
+			Error:      chatResp.Error.Message,
+		}, nil
+	}
+
+	if len(chatResp.Choices) == 0 {
+		return &ModelTestResponse{
+			Status:     "error",
+			LatencyMs:  latencyMs,
+			StatusCode: statusCode,
+			Error:      "chat probe returned no choices",
+		}, nil
+	}
+
+	msg := chatResp.Choices[0].Message
+	content := strings.TrimSpace(msg.Content)
+	reasoning := strings.TrimSpace(msg.ReasoningContent)
+	combined := strings.TrimSpace(content + " " + reasoning)
+
+	if combined == "" {
+		return &ModelTestResponse{
+			Status:     "error",
+			LatencyMs:  latencyMs,
+			StatusCode: statusCode,
+			Error:      "chat probe returned empty response",
+		}, nil
+	}
+
+	lowerCombined := strings.ToLower(combined)
+	for _, phrase := range billingErrorPhrases {
+		if strings.Contains(lowerCombined, phrase) {
+			snippet := combined
+			if len(snippet) > 200 {
+				snippet = snippet[:200]
+			}
+			return &ModelTestResponse{
+				Status:     "error",
+				LatencyMs:  latencyMs,
+				StatusCode: statusCode,
+				Error:      fmt.Sprintf("billing/balance error in chat response: %s", snippet),
+			}, nil
+		}
+	}
+
+	return &ModelTestResponse{
+		Status:       "ok",
+		LatencyMs:    latencyMs,
+		StatusCode:   statusCode,
+		ResponseText: content,
+	}, nil
+}
+
 // HideProviderModel sends PATCH /api/provider-models?provider=<provider>&modelId=<modelId> to hide a failing model
 func (c *Client) HideProviderModel(ctx context.Context, providerID, modelID string) error {
 	path := fmt.Sprintf("/api/provider-models?provider=%s&modelId=%s", url.QueryEscape(providerID), url.QueryEscape(modelID))
