@@ -193,19 +193,17 @@ func (sc *SyncCoordinator) Sync(ctx context.Context, comboName, strategy string,
 		return "", fmt.Errorf("failed to create combo %q: %w", comboName, createErr)
 	}
 
-	minContext := int64(0)
-	if sc.Filter != nil {
-		minContext = sc.Filter.MinContextLength
-	}
-
-	// Prune existing combo models whose known context length is below the minimum threshold
-	if comboExists && minContext > 0 && len(currentSteps) > 0 {
-		if pruned, removed := pruneLowContextSteps(currentSteps, contextMap, minContext, comboName); removed {
-			currentSteps = pruned
-			log.Printf("[INFO] Pruned low-context models from existing combo %q (%d models left). Updating combo in OmniRoute...", comboName, len(currentSteps))
+	// Clean existing combo steps: deduplicate and prune models failing capability or min-context checks
+	if comboExists && len(currentSteps) > 0 {
+		cleaned, deduped := deduplicateSteps(currentSteps)
+		cleaned, pruned := pruneInvalidSteps(cleaned, catalogMap, contextMap, sc.Filter, comboName)
+		if deduped || pruned {
+			currentSteps = cleaned
+			log.Printf("[INFO] Cleaned existing combo %q (deduped=%t, pruned=%t, %d models left). Updating combo in OmniRoute...",
+				comboName, deduped, pruned, len(currentSteps))
 			act, saveErr := saveCombo()
 			if saveErr != nil {
-				log.Printf("[ERROR] Failed to update combo after pruning low-context models: %v", saveErr)
+				log.Printf("[ERROR] Failed to update combo after cleaning existing models: %v", saveErr)
 			} else {
 				report.Action = act
 			}
@@ -234,27 +232,34 @@ func (sc *SyncCoordinator) Sync(ctx context.Context, comboName, strategy string,
 			continue
 		}
 
-		// Enrich context map with provider-level model metadata
+		// Enrich catalog & context maps with provider-level model metadata
 		for _, m := range providerModelsResp.Models {
+			idLower := strings.ToLower(strings.TrimSpace(m.ID))
+			if idLower == "" {
+				continue
+			}
+			provKey := strings.ToLower(provider) + "/" + stripProviderPrefix(provider, idLower)
 			if m.ContextLength > 0 {
-				idLower := strings.ToLower(strings.TrimSpace(m.ID))
-				if idLower != "" {
-					contextMap[strings.ToLower(provider)+"/"+idLower] = m.ContextLength
-					if _, exists := contextMap[idLower]; !exists {
-						contextMap[idLower] = m.ContextLength
-					}
+				contextMap[provKey] = m.ContextLength
+				if _, exists := contextMap[idLower]; !exists {
+					contextMap[idLower] = m.ContextLength
+				}
+			}
+			if m.Capabilities != nil {
+				if existing, ok := catalogMap[provKey]; !ok || existing.Capabilities == nil {
+					catalogMap[provKey] = m
 				}
 			}
 		}
 
-		// Re-check existing combo steps now that provider-level context metadata is loaded
-		if comboExists && minContext > 0 && len(currentSteps) > 0 {
-			if pruned, removed := pruneLowContextSteps(currentSteps, contextMap, minContext, comboName); removed {
+		// Re-check existing combo steps now that provider-level metadata is loaded
+		if comboExists && len(currentSteps) > 0 {
+			if pruned, removed := pruneInvalidSteps(currentSteps, catalogMap, contextMap, sc.Filter, comboName); removed {
 				currentSteps = pruned
-				log.Printf("[INFO] [%s] Pruned low-context models from combo %q (%d models left). Updating combo in OmniRoute...", provider, comboName, len(currentSteps))
+				log.Printf("[INFO] [%s] Pruned invalid/low-context models from combo %q (%d models left). Updating combo in OmniRoute...", provider, comboName, len(currentSteps))
 				act, saveErr := saveCombo()
 				if saveErr != nil {
-					log.Printf("[ERROR] Failed to update combo after pruning low-context models: %v", saveErr)
+					log.Printf("[ERROR] Failed to update combo after pruning models: %v", saveErr)
 				} else {
 					report.Action = act
 				}
@@ -394,15 +399,37 @@ func (sc *SyncCoordinator) Sync(ctx context.Context, comboName, strategy string,
 	return report, nil
 }
 
+// stripProviderPrefix removes a leading "<provider>/" prefix from model (case-insensitive) if present.
+func stripProviderPrefix(provider, model string) string {
+	m := strings.TrimSpace(model)
+	p := strings.TrimSpace(provider)
+	if p == "" || m == "" {
+		return m
+	}
+	prefix := strings.ToLower(p) + "/"
+	if strings.HasPrefix(strings.ToLower(m), prefix) {
+		return m[len(prefix):]
+	}
+	return m
+}
+
+// modelsMatch compares two model IDs belonging to the same provider, tolerating an optional "<provider>/" prefix.
+func modelsMatch(provider, modelA, modelB string) bool {
+	if strings.EqualFold(modelA, modelB) {
+		return true
+	}
+	return strings.EqualFold(stripProviderPrefix(provider, modelA), stripProviderPrefix(provider, modelB))
+}
+
 // containsStep checks whether a model step already exists in the given slice
 func containsStep(steps []ComboStep, provider, model string) (int, bool) {
 	for i, s := range steps {
-		if strings.EqualFold(s.Model, model) && strings.EqualFold(s.ProviderID, provider) {
+		if strings.EqualFold(s.ProviderID, provider) && modelsMatch(provider, s.Model, model) {
 			return i, true
 		}
 	}
 	for i, s := range steps {
-		if strings.EqualFold(s.Model, model) && s.ProviderID == "" {
+		if s.ProviderID == "" && modelsMatch(provider, s.Model, model) {
 			return i, true
 		}
 	}
@@ -414,8 +441,8 @@ func removeStep(steps []ComboStep, provider, model string) ([]ComboStep, bool) {
 	var remaining []ComboStep
 	removed := false
 	for _, s := range steps {
-		isMatch := strings.EqualFold(s.Model, model) && (s.ProviderID == "" || strings.EqualFold(s.ProviderID, provider))
-		if isMatch {
+		providerMatches := s.ProviderID == "" || strings.EqualFold(s.ProviderID, provider)
+		if providerMatches && modelsMatch(provider, s.Model, model) {
 			removed = true
 		} else {
 			remaining = append(remaining, s)
@@ -424,22 +451,83 @@ func removeStep(steps []ComboStep, provider, model string) ([]ComboStep, bool) {
 	return remaining, removed
 }
 
+// deduplicateSteps removes duplicate (provider, model) entries while preserving order.
+func deduplicateSteps(steps []ComboStep) ([]ComboStep, bool) {
+	if len(steps) < 2 {
+		return steps, false
+	}
+
+	seen := make(map[string]bool, len(steps))
+	var unique []ComboStep
+	removed := false
+
+	for _, s := range steps {
+		provLower := strings.ToLower(strings.TrimSpace(s.ProviderID))
+		bareLower := strings.ToLower(stripProviderPrefix(s.ProviderID, s.Model))
+		key := provLower + "|" + bareLower
+		if seen[key] {
+			removed = true
+			continue
+		}
+		seen[key] = true
+		unique = append(unique, s)
+	}
+	return unique, removed
+}
+
+// lookupCatalogEntry resolves the catalog metadata for a provider/model pair
+func lookupCatalogEntry(catalog map[string]ModelEntry, provider, modelID string) (ModelEntry, bool) {
+	if len(catalog) == 0 {
+		return ModelEntry{}, false
+	}
+	idLower := strings.ToLower(strings.TrimSpace(modelID))
+	if idLower == "" {
+		return ModelEntry{}, false
+	}
+	bareLower := strings.ToLower(stripProviderPrefix(provider, modelID))
+	if provider != "" {
+		if entry, ok := catalog[strings.ToLower(provider)+"/"+bareLower]; ok {
+			return entry, true
+		}
+	}
+	if entry, ok := catalog[idLower]; ok {
+		return entry, true
+	}
+	if bareLower != idLower {
+		if entry, ok := catalog[bareLower]; ok {
+			return entry, true
+		}
+	}
+	if idx := strings.LastIndex(bareLower, "/"); idx >= 0 {
+		if entry, ok := catalog[bareLower[idx+1:]]; ok {
+			return entry, true
+		}
+	}
+	return ModelEntry{}, false
+}
+
 // lookupContextLength resolves the known context window for a provider/model pair
 func lookupContextLength(contextMap map[string]int64, provider, modelID string) int64 {
 	idLower := strings.ToLower(strings.TrimSpace(modelID))
 	if idLower == "" {
 		return 0
 	}
+	bareLower := strings.ToLower(stripProviderPrefix(provider, modelID))
 	if provider != "" {
-		if ctxLen, ok := contextMap[strings.ToLower(provider)+"/"+idLower]; ok && ctxLen > 0 {
+		if ctxLen, ok := contextMap[strings.ToLower(provider)+"/"+bareLower]; ok && ctxLen > 0 {
 			return ctxLen
 		}
 	}
 	if ctxLen, ok := contextMap[idLower]; ok && ctxLen > 0 {
 		return ctxLen
 	}
-	if idx := strings.LastIndex(idLower, "/"); idx >= 0 {
-		if ctxLen, ok := contextMap[idLower[idx+1:]]; ok && ctxLen > 0 {
+	if bareLower != idLower {
+		if ctxLen, ok := contextMap[bareLower]; ok && ctxLen > 0 {
+			return ctxLen
+		}
+	}
+	if idx := strings.LastIndex(bareLower, "/"); idx >= 0 {
+		if ctxLen, ok := contextMap[bareLower[idx+1:]]; ok && ctxLen > 0 {
 			return ctxLen
 		}
 	}
@@ -473,9 +561,15 @@ func sortStepsByContext(steps []ComboStep, contextMap map[string]int64) bool {
 	return false
 }
 
-// pruneLowContextSteps removes steps whose known context window is strictly below minContext.
-func pruneLowContextSteps(steps []ComboStep, contextMap map[string]int64, minContext int64, comboName string) ([]ComboStep, bool) {
-	if minContext <= 0 || len(steps) == 0 {
+// pruneInvalidSteps removes steps that fail the minimum context threshold or required capabilities (tool calling + reasoning).
+func pruneInvalidSteps(
+	steps []ComboStep,
+	catalog map[string]ModelEntry,
+	contextMap map[string]int64,
+	filter *ModelFilter,
+	comboName string,
+) ([]ComboStep, bool) {
+	if len(steps) == 0 || filter == nil {
 		return steps, false
 	}
 
@@ -483,12 +577,24 @@ func pruneLowContextSteps(steps []ComboStep, contextMap map[string]int64, minCon
 	removed := false
 	for _, s := range steps {
 		ctxLen := lookupContextLength(contextMap, s.ProviderID, s.Model)
-		if ctxLen > 0 && ctxLen < minContext {
+		if filter.MinContextLength > 0 && ctxLen > 0 && ctxLen < filter.MinContextLength {
 			log.Printf("[WARN] Removing existing model %q (provider: %s) from combo %q: context_length=%d < min=%d",
-				s.Model, s.ProviderID, comboName, ctxLen, minContext)
+				s.Model, s.ProviderID, comboName, ctxLen, filter.MinContextLength)
 			removed = true
 			continue
 		}
+
+		if catEntry, found := lookupCatalogEntry(catalog, s.ProviderID, s.Model); found && catEntry.Capabilities != nil {
+			hasTools := filter.HasToolCalling(&catEntry)
+			hasReason := filter.HasReasoning(&catEntry)
+			if !hasTools || !hasReason {
+				log.Printf("[WARN] Removing existing model %q (provider: %s) from combo %q: missing required capabilities (tools=%t, reasoning=%t)",
+					s.Model, s.ProviderID, comboName, hasTools, hasReason)
+				removed = true
+				continue
+			}
+		}
+
 		kept = append(kept, s)
 	}
 	return kept, removed

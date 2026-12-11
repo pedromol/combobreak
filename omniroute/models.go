@@ -38,10 +38,12 @@ func (m *ModelEntry) UnmarshalJSON(data []byte) error {
 
 	if m.ContextLength <= 0 {
 		var extra struct {
-			ContextLengthCamel any `json:"contextLength,omitempty"`
-			ContextWindow      any `json:"context_window,omitempty"`
-			ContextWindowCamel any `json:"contextWindow,omitempty"`
-			MaxContextTokens   any `json:"max_context_tokens,omitempty"`
+			ContextLengthCamel  any `json:"contextLength,omitempty"`
+			ContextWindow       any `json:"context_window,omitempty"`
+			ContextWindowCamel  any `json:"contextWindow,omitempty"`
+			MaxContextTokens    any `json:"max_context_tokens,omitempty"`
+			MaxInputTokens      any `json:"max_input_tokens,omitempty"`
+			MaxInputTokensCamel any `json:"maxInputTokens,omitempty"`
 		}
 		if err := json.Unmarshal(data, &extra); err == nil {
 			for _, candidate := range []any{
@@ -49,6 +51,8 @@ func (m *ModelEntry) UnmarshalJSON(data []byte) error {
 				extra.ContextWindow,
 				extra.ContextWindowCamel,
 				extra.MaxContextTokens,
+				extra.MaxInputTokens,
+				extra.MaxInputTokensCamel,
 			} {
 				if v, ok := toInt64(candidate); ok && v > 0 {
 					m.ContextLength = v

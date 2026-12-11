@@ -146,6 +146,16 @@ func TestModelEntry_UnmarshalContextLengthVariants(t *testing.T) {
 			want: 1048576,
 		},
 		{
+			name: "max_input_tokens fallback when context_length missing",
+			raw:  `{"id":"cohere/rerank-v3.5","max_input_tokens":4096}`,
+			want: 4096,
+		},
+		{
+			name: "camelCase maxInputTokens fallback",
+			raw:  `{"id":"m7","maxInputTokens":16384}`,
+			want: 16384,
+		},
+		{
 			name: "missing context defaults to 0",
 			raw:  `{"id":"m6"}`,
 			want: 0,

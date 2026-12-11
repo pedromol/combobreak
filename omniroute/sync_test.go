@@ -574,3 +574,115 @@ func TestSyncCoordinator_MinContextFilterPruneAndSort(t *testing.T) {
 		t.Errorf("expected %d approved models in report, got %d", len(wantOrder), len(report.ModelsApproved))
 	}
 }
+
+func TestSyncCoordinator_DeduplicatePruneCapabilitiesAndPrefixMatch(t *testing.T) {
+	var lastSavedModels []ComboStep
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/models":
+			// Raw JSON so we also exercise max_input_tokens fallback unmarshaling
+			_, _ = w.Write([]byte(`{
+				"data": [
+					{
+						"id": "cohere/rerank-v3.5",
+						"max_input_tokens": 4096,
+						"capabilities": {"tool_calling": false, "reasoning": false}
+					},
+					{
+						"id": "gemini/no-reasoning-1m",
+						"context_length": 1048576,
+						"capabilities": {"tool_calling": true, "reasoning": false}
+					},
+					{
+						"id": "gemini/good-flash",
+						"context_length": 1048576,
+						"capabilities": {"tool_calling": true, "reasoning": true}
+					},
+					{
+						"id": "gemini/broken-flash",
+						"context_length": 262144,
+						"capabilities": {"tool_calling": true, "reasoning": true}
+					}
+				]
+			}`))
+
+		case r.Method == http.MethodPost && r.URL.Path == "/api/providers/test-batch":
+			_ = json.NewEncoder(w).Encode(ProviderTestBatchResponse{
+				Results: []ProviderTestResult{{Provider: "gemini", Valid: true}},
+			})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/api/synced-available-models":
+			w.WriteHeader(http.StatusOK)
+
+		case r.Method == http.MethodGet && r.URL.Path == "/api/provider-models":
+			_ = json.NewEncoder(w).Encode(ProviderModelsResponse{
+				Models: []ModelEntry{
+					{ID: "good-flash"},
+					{ID: "broken-flash"},
+				},
+			})
+
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/provider-models":
+			w.WriteHeader(http.StatusOK)
+
+		case r.Method == http.MethodPost && r.URL.Path == "/api/models/test":
+			var req ModelTestRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req.ModelID == "broken-flash" {
+				_ = json.NewEncoder(w).Encode(ModelTestResponse{Status: "error", StatusCode: 500, Error: "boom"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(ModelTestResponse{Status: "ok"})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/api/combos":
+			_ = json.NewEncoder(w).Encode([]Combo{
+				{
+					ID:   "combobreak",
+					Name: "combobreak",
+					Models: []ComboStep{
+						{Model: "gemini/good-flash", ProviderID: "gemini"},
+						{Model: "gemini/good-flash", ProviderID: "gemini"},
+						{Model: "good-flash", ProviderID: "gemini"},
+						{Model: "gemini/broken-flash", ProviderID: "gemini"},
+						{Model: "gemini/no-reasoning-1m", ProviderID: "gemini"},
+						{Model: "cohere/rerank-v3.5", ProviderID: "openrouter"},
+					},
+				},
+			})
+
+		case r.Method == http.MethodPut && r.URL.Path == "/api/combos/combobreak":
+			var c Combo
+			_ = json.NewDecoder(r.Body).Decode(&c)
+			lastSavedModels = c.Models
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	client := NewClient(ts.URL, "test-key", ts.Client())
+	client.RetryBaseDelay = 5 * time.Millisecond
+	filter := NewModelFilter("combobreak").WithMinContext(131072)
+	coordinator := NewSyncCoordinator(client, filter)
+
+	report, err := coordinator.Sync(context.Background(), "combobreak", "context-optimized", false, true)
+	if err != nil {
+		t.Fatalf("unexpected sync error: %v", err)
+	}
+
+	if len(lastSavedModels) != 1 {
+		t.Fatalf("expected exactly 1 model left in combo, got %d: %+v", len(lastSavedModels), lastSavedModels)
+	}
+	if lastSavedModels[0].Model != "gemini/good-flash" || lastSavedModels[0].ProviderID != "gemini" {
+		t.Errorf("unexpected remaining step: %+v", lastSavedModels[0])
+	}
+	if len(report.ModelsApproved) != 1 {
+		t.Errorf("expected 1 approved model in report, got %d", len(report.ModelsApproved))
+	}
+}
