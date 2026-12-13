@@ -814,3 +814,85 @@ func TestSyncCoordinator_ChatProbeRejectsPaidBalanceAndEmpty(t *testing.T) {
 		t.Errorf("expected 1 approved and 2 failed, got approved=%d failed=%d", len(report.ModelsApproved), len(report.ModelsFailed))
 	}
 }
+
+func TestSyncCoordinator_ConcurrentModelTesting(t *testing.T) {
+	var (
+		inFlight    int32
+		maxInFlight int32
+		testedCount int32
+	)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/models":
+			_ = json.NewEncoder(w).Encode(ModelListResponse{Data: []ModelEntry{}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/providers/test-batch":
+			_ = json.NewEncoder(w).Encode(ProviderTestBatchResponse{
+				Results: []ProviderTestResult{{Provider: "nvidia", Valid: true}},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/synced-available-models":
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/provider-models":
+			_ = json.NewEncoder(w).Encode(ProviderModelsResponse{
+				Models: []ModelEntry{
+					{ID: "m1"}, {ID: "m2"}, {ID: "m3"}, {ID: "m4"},
+					{ID: "m5"}, {ID: "m6"}, {ID: "m7"}, {ID: "m8"},
+				},
+			})
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/provider-models":
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/models/test":
+			cur := atomic.AddInt32(&inFlight, 1)
+			for {
+				prev := atomic.LoadInt32(&maxInFlight)
+				if cur <= prev || atomic.CompareAndSwapInt32(&maxInFlight, prev, cur) {
+					break
+				}
+			}
+			time.Sleep(40 * time.Millisecond)
+			atomic.AddInt32(&inFlight, -1)
+			atomic.AddInt32(&testedCount, 1)
+
+			var req ModelTestRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req.ModelID == "m2" || req.ModelID == "m4" {
+				_ = json.NewEncoder(w).Encode(ModelTestResponse{Status: "error", Error: "quota"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(ModelTestResponse{Status: "ok", LatencyMs: 40, ResponseText: "pong"})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/combos":
+			_ = json.NewEncoder(w).Encode([]Combo{})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/combos":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "combobreak"})
+		case r.Method == http.MethodPut && r.URL.Path == "/api/combos/combobreak":
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	client := NewClient(ts.URL, "test-key", ts.Client())
+	filter := NewModelFilter("combobreak")
+	coordinator := NewSyncCoordinator(client, filter).WithConcurrency(4)
+
+	report, err := coordinator.Sync(context.Background(), "combobreak", "context-optimized", false, false)
+	if err != nil {
+		t.Fatalf("unexpected sync error: %v", err)
+	}
+
+	if got := atomic.LoadInt32(&testedCount); got != 8 {
+		t.Errorf("expected 8 tested models, got %d", got)
+	}
+	if peak := atomic.LoadInt32(&maxInFlight); peak < 2 || peak > 4 {
+		t.Errorf("expected max concurrent in-flight tests in [2..4], got %d", peak)
+	}
+	if report.TotalModelsTested != 8 || len(report.ModelsApproved) != 6 || len(report.ModelsFailed) != 2 {
+		t.Errorf("unexpected report counts: tested=%d approved=%d failed=%d",
+			report.TotalModelsTested, len(report.ModelsApproved), len(report.ModelsFailed))
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"log"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // SyncReport summarizes the results of a sync operation
@@ -23,13 +24,15 @@ type SyncCoordinator struct {
 	Client      *Client
 	Filter      *ModelFilter
 	ProbeTokens int
+	Concurrency int
 }
 
 // NewSyncCoordinator creates a new coordinator
 func NewSyncCoordinator(client *Client, filter *ModelFilter) *SyncCoordinator {
 	return &SyncCoordinator{
-		Client: client,
-		Filter: filter,
+		Client:      client,
+		Filter:      filter,
+		Concurrency: 1,
 	}
 }
 
@@ -37,6 +40,16 @@ func NewSyncCoordinator(client *Client, filter *ModelFilter) *SyncCoordinator {
 // /v1/chat/completions probe after /api/models/test succeeds (0 disables the probe).
 func (sc *SyncCoordinator) WithProbeTokens(probeTokens int) *SyncCoordinator {
 	sc.ProbeTokens = probeTokens
+	return sc
+}
+
+// WithConcurrency configures the number of parallel workers used to test models per provider.
+// Values < 1 default to 1 (sequential).
+func (sc *SyncCoordinator) WithConcurrency(workers int) *SyncCoordinator {
+	if workers < 1 {
+		workers = 1
+	}
+	sc.Concurrency = workers
 	return sc
 }
 
@@ -293,99 +306,135 @@ func (sc *SyncCoordinator) Sync(ctx context.Context, comboName, strategy string,
 			log.Printf("[WARN] [%s] Failed to unhide models: %v. Attempting tests anyway.", provider, unhideErr)
 		}
 
-		// Test each candidate model sequentially and update combo progressively
+		// Test candidate models using a bounded worker pool and update combo progressively
+		workers := sc.Concurrency
+		if workers < 1 {
+			workers = 1
+		}
+		if workers > len(candidates) {
+			workers = len(candidates)
+		}
+
+		jobs := make(chan ModelEntry, len(candidates))
 		for _, candidate := range candidates {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
+			jobs <- candidate
+		}
+		close(jobs)
 
-			modelID := candidate.ID
-			report.TotalModelsTested++
+		var (
+			wg      sync.WaitGroup
+			stateMu sync.Mutex
+		)
 
-			log.Printf("[INFO] [%s] Testing model %q via POST /api/models/test...", provider, modelID)
-			testResp, testErr := sc.Client.TestModel(ctx, provider, modelID)
-			if testErr != nil {
-				log.Printf("[WARN] [%s] Model %q transport error: %v. Treating as failed.", provider, modelID, testErr)
-				report.ModelsFailed = append(report.ModelsFailed, fmt.Sprintf("%s/%s", provider, modelID))
-				_ = sc.Client.HideProviderModel(ctx, provider, modelID)
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for candidate := range jobs {
+					if ctx.Err() != nil {
+						return
+					}
 
-				// If model was present in combo, remove it immediately
-				if newSteps, removed := removeStep(currentSteps, provider, modelID); removed {
-					currentSteps = newSteps
-					log.Printf("[WARN] [%s] Removed failed model %q from combo %q (%d models left). Updating combo in OmniRoute...",
-						provider, modelID, comboName, len(currentSteps))
-					act, err := saveCombo()
-					if err != nil {
-						log.Printf("[ERROR] Failed to update combo after removing %q: %v", modelID, err)
+					modelID := candidate.ID
+
+					log.Printf("[INFO] [%s] Testing model %q via POST /api/models/test...", provider, modelID)
+					testResp, testErr := sc.Client.TestModel(ctx, provider, modelID)
+					if testErr != nil {
+						log.Printf("[WARN] [%s] Model %q transport error: %v. Treating as failed.", provider, modelID, testErr)
+						_ = sc.Client.HideProviderModel(ctx, provider, modelID)
+
+						stateMu.Lock()
+						report.TotalModelsTested++
+						report.ModelsFailed = append(report.ModelsFailed, fmt.Sprintf("%s/%s", provider, modelID))
+						if newSteps, removed := removeStep(currentSteps, provider, modelID); removed {
+							currentSteps = newSteps
+							log.Printf("[WARN] [%s] Removed failed model %q from combo %q (%d models left). Updating combo in OmniRoute...",
+								provider, modelID, comboName, len(currentSteps))
+							act, err := saveCombo()
+							if err != nil {
+								log.Printf("[ERROR] Failed to update combo after removing %q: %v", modelID, err)
+							} else {
+								report.Action = act
+							}
+						}
+						stateMu.Unlock()
+						continue
+					}
+
+					if testResp.Status == "ok" && sc.ProbeTokens > 0 {
+						log.Printf("[INFO] [%s] Probing model %q with ~%d tokens via POST /v1/chat/completions...", provider, modelID, sc.ProbeTokens)
+						probeResp, probeErr := sc.Client.ProbeModelChat(ctx, provider, modelID, sc.ProbeTokens)
+						if probeErr != nil {
+							testResp = &ModelTestResponse{
+								Status: "error",
+								Error:  fmt.Sprintf("chat probe transport error: %v", probeErr),
+							}
+						} else if probeResp.Status != "ok" {
+							testResp = probeResp
+						} else {
+							log.Printf("[INFO] [%s] Model %q PASSED ~%d-token chat probe (latency: %dms)", provider, modelID, sc.ProbeTokens, probeResp.LatencyMs)
+						}
+					}
+
+					if testResp.Status == "ok" {
+						log.Printf("[INFO] [%s] Model %q PASSED (latency: %dms)", provider, modelID, testResp.LatencyMs)
+						stateMu.Lock()
+						report.TotalModelsTested++
+						if idx, found := containsStep(currentSteps, provider, modelID); !found {
+							// Discovered new model: append to combo and update immediately
+							step := ComboStep{
+								Model:      modelID,
+								ProviderID: provider,
+							}
+							currentSteps = append(currentSteps, step)
+							log.Printf("[INFO] [%s] Discovered new model %q. Added to combo %q (now %d models). Updating combo in OmniRoute...",
+								provider, modelID, comboName, len(currentSteps))
+							act, err := saveCombo()
+							if err != nil {
+								log.Printf("[ERROR] Failed to update combo after adding %q: %v", modelID, err)
+							} else {
+								report.Action = act
+								log.Printf("[INFO] Combo %q successfully %s with %d models.", comboName, act, len(currentSteps))
+							}
+						} else {
+							// Model was already present; backfill providerID if empty
+							if currentSteps[idx].ProviderID == "" {
+								currentSteps[idx].ProviderID = provider
+							}
+							log.Printf("[INFO] [%s] Model %q PASSED and is already active in combo %q (%d models).",
+								provider, modelID, comboName, len(currentSteps))
+						}
+						stateMu.Unlock()
 					} else {
-						report.Action = act
-					}
-				}
-				continue
-			}
+						log.Printf("[WARN] [%s] Model %q FAILED test (status: %s, code: %d, err: %s). Hiding in OmniRoute...",
+							provider, modelID, testResp.Status, testResp.StatusCode, testResp.Error)
+						if hideErr := sc.Client.HideProviderModel(ctx, provider, modelID); hideErr != nil {
+							log.Printf("[WARN] [%s] Failed to hide model %q: %v", provider, modelID, hideErr)
+						}
 
-			if testResp.Status == "ok" && sc.ProbeTokens > 0 {
-				log.Printf("[INFO] [%s] Probing model %q with ~%d tokens via POST /v1/chat/completions...", provider, modelID, sc.ProbeTokens)
-				probeResp, probeErr := sc.Client.ProbeModelChat(ctx, provider, modelID, sc.ProbeTokens)
-				if probeErr != nil {
-					testResp = &ModelTestResponse{
-						Status: "error",
-						Error:  fmt.Sprintf("chat probe transport error: %v", probeErr),
+						stateMu.Lock()
+						report.TotalModelsTested++
+						report.ModelsFailed = append(report.ModelsFailed, fmt.Sprintf("%s/%s", provider, modelID))
+						if newSteps, removed := removeStep(currentSteps, provider, modelID); removed {
+							currentSteps = newSteps
+							log.Printf("[WARN] [%s] Removed failed model %q from combo %q (%d models left). Updating combo in OmniRoute...",
+								provider, modelID, comboName, len(currentSteps))
+							act, err := saveCombo()
+							if err != nil {
+								log.Printf("[ERROR] Failed to update combo after removing %q: %v", modelID, err)
+							} else {
+								report.Action = act
+							}
+						}
+						stateMu.Unlock()
 					}
-				} else if probeResp.Status != "ok" {
-					testResp = probeResp
-				} else {
-					log.Printf("[INFO] [%s] Model %q PASSED ~%d-token chat probe (latency: %dms)", provider, modelID, sc.ProbeTokens, probeResp.LatencyMs)
 				}
-			}
+			}()
+		}
 
-			if testResp.Status == "ok" {
-				log.Printf("[INFO] [%s] Model %q PASSED (latency: %dms)", provider, modelID, testResp.LatencyMs)
-				if idx, found := containsStep(currentSteps, provider, modelID); !found {
-					// Discovered new model: append to combo and update immediately
-					step := ComboStep{
-						Model:      modelID,
-						ProviderID: provider,
-					}
-					currentSteps = append(currentSteps, step)
-					log.Printf("[INFO] [%s] Discovered new model %q. Added to combo %q (now %d models). Updating combo in OmniRoute...",
-						provider, modelID, comboName, len(currentSteps))
-					act, err := saveCombo()
-					if err != nil {
-						log.Printf("[ERROR] Failed to update combo after adding %q: %v", modelID, err)
-					} else {
-						report.Action = act
-						log.Printf("[INFO] Combo %q successfully %s with %d models.", comboName, act, len(currentSteps))
-					}
-				} else {
-					// Model was already present; backfill providerID if empty
-					if currentSteps[idx].ProviderID == "" {
-						currentSteps[idx].ProviderID = provider
-					}
-					log.Printf("[INFO] [%s] Model %q PASSED and is already active in combo %q (%d models).",
-						provider, modelID, comboName, len(currentSteps))
-				}
-			} else {
-				log.Printf("[WARN] [%s] Model %q FAILED test (status: %s, code: %d, err: %s). Hiding in OmniRoute...",
-					provider, modelID, testResp.Status, testResp.StatusCode, testResp.Error)
-				report.ModelsFailed = append(report.ModelsFailed, fmt.Sprintf("%s/%s", provider, modelID))
-				if hideErr := sc.Client.HideProviderModel(ctx, provider, modelID); hideErr != nil {
-					log.Printf("[WARN] [%s] Failed to hide model %q: %v", provider, modelID, hideErr)
-				}
-
-				// If model was present in combo, remove it immediately
-				if newSteps, removed := removeStep(currentSteps, provider, modelID); removed {
-					currentSteps = newSteps
-					log.Printf("[WARN] [%s] Removed failed model %q from combo %q (%d models left). Updating combo in OmniRoute...",
-						provider, modelID, comboName, len(currentSteps))
-					act, err := saveCombo()
-					if err != nil {
-						log.Printf("[ERROR] Failed to update combo after removing %q: %v", modelID, err)
-					} else {
-						report.Action = act
-					}
-				}
-			}
+		wg.Wait()
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 	}
 

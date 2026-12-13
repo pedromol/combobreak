@@ -40,6 +40,8 @@ spec:
                   value: "128000"
                 - name: TEST_PROBE_TOKENS
                   value: "8192"
+                - name: TEST_CONCURRENCY
+                  value: "4"
                 - name: OMNIROUTE_TIMEOUT
                   value: "60s"
               resources:

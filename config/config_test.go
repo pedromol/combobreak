@@ -40,6 +40,41 @@ func TestLoadFromEnvAndFlags(t *testing.T) {
 	if cfg.ProbeTokens != DefaultProbeTokens {
 		t.Errorf("expected default probe tokens %d, got %d", DefaultProbeTokens, cfg.ProbeTokens)
 	}
+	if cfg.TestConcurrency != DefaultTestConcurrency {
+		t.Errorf("expected default concurrency %d, got %d", DefaultTestConcurrency, cfg.TestConcurrency)
+	}
+}
+
+func TestLoadFromEnvAndFlags_Concurrency(t *testing.T) {
+	_ = os.Setenv("TEST_CONCURRENCY", "8")
+	defer func() {
+		_ = os.Unsetenv("TEST_CONCURRENCY")
+	}()
+
+	cfg, err := LoadFromEnvAndFlags([]string{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.TestConcurrency != 8 {
+		t.Errorf("expected TestConcurrency 8 from env, got %d", cfg.TestConcurrency)
+	}
+
+	cfgFlag, err := LoadFromEnvAndFlags([]string{"-concurrency", "2"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfgFlag.TestConcurrency != 2 {
+		t.Errorf("expected TestConcurrency 2 from flag override, got %d", cfgFlag.TestConcurrency)
+	}
+
+	_ = os.Setenv("TEST_CONCURRENCY", "0")
+	if _, err := LoadFromEnvAndFlags([]string{}); err == nil {
+		t.Fatal("expected error for TEST_CONCURRENCY=0, got nil")
+	}
+	_ = os.Unsetenv("TEST_CONCURRENCY")
+	if _, err := LoadFromEnvAndFlags([]string{"-concurrency", "0"}); err == nil {
+		t.Fatal("expected error for -concurrency=0, got nil")
+	}
 }
 
 func TestLoadFromEnvAndFlags_ProbeTokens(t *testing.T) {
