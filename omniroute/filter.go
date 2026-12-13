@@ -21,18 +21,26 @@ type FilterResult struct {
 type ModelFilter struct {
 	ExcludedComboName string
 	MinContextLength  int64
+	RequireReasoning  bool
 }
 
 // NewModelFilter creates a filter instance
 func NewModelFilter(excludedComboName string) *ModelFilter {
 	return &ModelFilter{
 		ExcludedComboName: strings.ToLower(excludedComboName),
+		RequireReasoning:  true,
 	}
 }
 
 // WithMinContext configures the minimum required context window in tokens (0 disables the check)
 func (f *ModelFilter) WithMinContext(minContextLength int64) *ModelFilter {
 	f.MinContextLength = minContextLength
+	return f
+}
+
+// WithRequireReasoning configures whether reasoning capability is required
+func (f *ModelFilter) WithRequireReasoning(require bool) *ModelFilter {
+	f.RequireReasoning = require
 	return f
 }
 
@@ -168,7 +176,7 @@ func (f *ModelFilter) Evaluate(m *ModelEntry) FilterResult {
 	}
 
 	res.HasReason = f.HasReasoning(m)
-	if !res.HasReason {
+	if f.RequireReasoning && !res.HasReason {
 		res.RejectNotes = append(res.RejectNotes, "missing reasoning capability")
 	}
 
@@ -184,7 +192,7 @@ func (f *ModelFilter) Evaluate(m *ModelEntry) FilterResult {
 		res.RejectNotes = append(res.RejectNotes, fmt.Sprintf("context length %d below minimum %d", m.ContextLength, f.MinContextLength))
 	}
 
-	res.Passed = res.HasToolCall && res.HasReason && res.IsFree && res.MeetsMinContext
+	res.Passed = res.HasToolCall && (!f.RequireReasoning || res.HasReason) && res.IsFree && res.MeetsMinContext
 	return res
 }
 

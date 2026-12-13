@@ -19,6 +19,9 @@ const DefaultProbeTokens int = 8192
 // DefaultTestConcurrency is the default number of parallel workers used to test models
 const DefaultTestConcurrency int = 4
 
+// DefaultRequireReasoning controls whether models must declare reasoning capability by default
+const DefaultRequireReasoning bool = false
+
 // Config holds the runtime configuration for combobreak
 type Config struct {
 	BaseURL          string
@@ -32,6 +35,7 @@ type Config struct {
 	MinContextLength int64
 	ProbeTokens      int
 	TestConcurrency  int
+	RequireReasoning bool
 }
 
 // LoadFromEnvAndFlags loads configurations prioritizing flags, then environment variables, with fallback defaults
@@ -75,6 +79,15 @@ func LoadFromEnvAndFlags(args []string) (*Config, error) {
 		defaultConcurrency = parsed
 	}
 
+	defaultRequireReasoning := DefaultRequireReasoning
+	if envReqReason := os.Getenv("REQUIRE_REASONING"); envReqReason != "" {
+		parsed, err := strconv.ParseBool(strings.TrimSpace(envReqReason))
+		if err != nil {
+			return nil, fmt.Errorf("invalid REQUIRE_REASONING %q: must be a boolean", envReqReason)
+		}
+		defaultRequireReasoning = parsed
+	}
+
 	cfg := &Config{
 		BaseURL:          getEnvOrDefault("OMNIROUTE_BASE_URL", "http://localhost:20128"),
 		APIKey:           os.Getenv("OMNIROUTE_API_KEY"),
@@ -84,6 +97,7 @@ func LoadFromEnvAndFlags(args []string) (*Config, error) {
 		MinContextLength: defaultMinContext,
 		ProbeTokens:      defaultProbeTokens,
 		TestConcurrency:  defaultConcurrency,
+		RequireReasoning: defaultRequireReasoning,
 	}
 
 	fs := flag.NewFlagSet("combobreak", flag.ContinueOnError)
@@ -98,6 +112,7 @@ func LoadFromEnvAndFlags(args []string) (*Config, error) {
 	fs.Int64Var(&cfg.MinContextLength, "min-context", cfg.MinContextLength, "Minimum context window in tokens (0 to disable; env: MIN_CONTEXT_LENGTH)")
 	fs.IntVar(&cfg.ProbeTokens, "probe-tokens", cfg.ProbeTokens, "Approximate input tokens for /v1/chat/completions balance/context probe (0 to disable; env: TEST_PROBE_TOKENS)")
 	fs.IntVar(&cfg.TestConcurrency, "concurrency", cfg.TestConcurrency, "Number of parallel workers for model testing (env: TEST_CONCURRENCY)")
+	fs.BoolVar(&cfg.RequireReasoning, "require-reasoning", cfg.RequireReasoning, "Require reasoning capability on models (env: REQUIRE_REASONING)")
 
 	if err := fs.Parse(args); err != nil {
 		return nil, err

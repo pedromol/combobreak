@@ -43,6 +43,37 @@ func TestLoadFromEnvAndFlags(t *testing.T) {
 	if cfg.TestConcurrency != DefaultTestConcurrency {
 		t.Errorf("expected default concurrency %d, got %d", DefaultTestConcurrency, cfg.TestConcurrency)
 	}
+	if cfg.RequireReasoning != DefaultRequireReasoning {
+		t.Errorf("expected default RequireReasoning %t, got %t", DefaultRequireReasoning, cfg.RequireReasoning)
+	}
+}
+
+func TestLoadFromEnvAndFlags_RequireReasoning(t *testing.T) {
+	_ = os.Setenv("REQUIRE_REASONING", "true")
+	defer func() {
+		_ = os.Unsetenv("REQUIRE_REASONING")
+	}()
+
+	cfg, err := LoadFromEnvAndFlags([]string{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !cfg.RequireReasoning {
+		t.Errorf("expected RequireReasoning=true from env")
+	}
+
+	cfgFlag, err := LoadFromEnvAndFlags([]string{"-require-reasoning=false"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfgFlag.RequireReasoning {
+		t.Errorf("expected RequireReasoning=false from flag override")
+	}
+
+	_ = os.Setenv("REQUIRE_REASONING", "maybe")
+	if _, err := LoadFromEnvAndFlags([]string{}); err == nil {
+		t.Fatal("expected error for invalid REQUIRE_REASONING, got nil")
+	}
 }
 
 func TestLoadFromEnvAndFlags_Concurrency(t *testing.T) {

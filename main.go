@@ -25,7 +25,9 @@ func main() {
 	}
 
 	client := omniroute.NewClient(cfg.BaseURL, cfg.APIKey, httpClient)
-	modelFilter := omniroute.NewModelFilter(cfg.ComboName).WithMinContext(cfg.MinContextLength)
+	modelFilter := omniroute.NewModelFilter(cfg.ComboName).
+		WithMinContext(cfg.MinContextLength).
+		WithRequireReasoning(cfg.RequireReasoning)
 	coordinator := omniroute.NewSyncCoordinator(client, modelFilter).
 		WithProbeTokens(cfg.ProbeTokens).
 		WithConcurrency(cfg.TestConcurrency)
@@ -113,6 +115,7 @@ func printBanner(cfg *config.Config) {
 	} else {
 		fmt.Println(" Probe Tokens: disabled")
 	}
+	fmt.Printf(" Reasoning   : required=%t\n", cfg.RequireReasoning)
 	fmt.Printf(" Concurrency : %d worker(s)\n", cfg.TestConcurrency)
 	fmt.Printf(" Timeout     : %v\n", cfg.Timeout)
 	fmt.Printf(" Dry Run     : %t\n", cfg.DryRun)

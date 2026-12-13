@@ -659,7 +659,7 @@ func pruneInvalidSteps(
 		if catEntry, found := lookupCatalogEntry(catalog, s.ProviderID, s.Model); found && catEntry.Capabilities != nil {
 			hasTools := filter.HasToolCalling(&catEntry)
 			hasReason := filter.HasReasoning(&catEntry)
-			if !hasTools || !hasReason {
+			if !hasTools || (filter.RequireReasoning && !hasReason) {
 				log.Printf("[WARN] Removing existing model %q (provider: %s) from combo %q: missing required capabilities (tools=%t, reasoning=%t)",
 					s.Model, s.ProviderID, comboName, hasTools, hasReason)
 				removed = true
@@ -744,11 +744,11 @@ func (sc *SyncCoordinator) extractCandidateModels(
 			ContextLength: ctxLen,
 		}
 
-		// Verify tool calling and reasoning capabilities when available
+		// Verify tool calling (and reasoning when required) capabilities when available
 		if caps != nil && sc.Filter != nil {
 			hasTools := sc.Filter.HasToolCalling(&m)
 			hasReason := sc.Filter.HasReasoning(&m)
-			if !hasTools || !hasReason {
+			if !hasTools || (sc.Filter.RequireReasoning && !hasReason) {
 				if verbose {
 					log.Printf("[DEBUG] [%s] Excluding %q: tools=%t, reasoning=%t", provider, idTrimmed, hasTools, hasReason)
 				}
