@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -402,6 +403,65 @@ func TestNewClient_DefaultHTTPClient(t *testing.T) {
 	}
 	if client.HTTPClient.Timeout != 60*time.Second {
 		t.Errorf("expected default timeout 60s, got %v", client.HTTPClient.Timeout)
+	}
+}
+
+func TestClient_ProbeModelChat_RequiresPong(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req ChatCompletionRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatalf("failed to decode request: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Model {
+		case "prov/valid-pong":
+			_ = json.NewEncoder(w).Encode(ChatCompletionResponse{
+				Choices: []ChatCompletionChoice{{
+					Message: ChatMessage{Role: "assistant", Content: "Pong."},
+				}},
+			})
+		case "prov/no-credits-http200":
+			_ = json.NewEncoder(w).Encode(ChatCompletionResponse{
+				Choices: []ChatCompletionChoice{{
+					Message: ChatMessage{Role: "assistant", Content: "Your account has no credits left. Please top up."},
+				}},
+			})
+		case "prov/reasoning-only-no-content":
+			_ = json.NewEncoder(w).Encode(ChatCompletionResponse{
+				Choices: []ChatCompletionChoice{{
+					Message: ChatMessage{Role: "assistant", Content: "", ReasoningContent: "I should reply with pong"},
+				}},
+			})
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer ts.Close()
+
+	client := NewClient(ts.URL, "key", ts.Client())
+
+	okResp, err := client.ProbeModelChat(context.Background(), "prov", "valid-pong", 64)
+	if err != nil {
+		t.Fatalf("unexpected error for valid-pong: %v", err)
+	}
+	if okResp.Status != "ok" {
+		t.Errorf("expected ok for valid-pong, got %+v", okResp)
+	}
+
+	noCreditsResp, err := client.ProbeModelChat(context.Background(), "prov", "no-credits-http200", 64)
+	if err != nil {
+		t.Fatalf("unexpected error for no-credits-http200: %v", err)
+	}
+	if noCreditsResp.Status != "error" || !strings.Contains(noCreditsResp.Error, "missing 'pong'") {
+		t.Errorf("expected error mentioning missing 'pong' for no-credits-http200, got %+v", noCreditsResp)
+	}
+
+	reasoningOnlyResp, err := client.ProbeModelChat(context.Background(), "prov", "reasoning-only-no-content", 64)
+	if err != nil {
+		t.Fatalf("unexpected error for reasoning-only-no-content: %v", err)
+	}
+	if reasoningOnlyResp.Status != "error" || !strings.Contains(reasoningOnlyResp.Error, "missing 'pong'") {
+		t.Errorf("expected error mentioning missing 'pong' for reasoning-only-no-content, got %+v", reasoningOnlyResp)
 	}
 }
 

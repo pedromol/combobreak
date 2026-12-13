@@ -353,6 +353,19 @@ func (c *Client) ProbeModelChat(ctx context.Context, providerID, modelID string,
 		}
 	}
 
+	if !strings.Contains(strings.ToLower(content), "pong") {
+		snippet := combined
+		if len(snippet) > 200 {
+			snippet = snippet[:200]
+		}
+		return &ModelTestResponse{
+			Status:     "error",
+			LatencyMs:  latencyMs,
+			StatusCode: statusCode,
+			Error:      fmt.Sprintf("unexpected chat probe response (missing 'pong'): %s", snippet),
+		}, nil
+	}
+
 	return &ModelTestResponse{
 		Status:       "ok",
 		LatencyMs:    latencyMs,
