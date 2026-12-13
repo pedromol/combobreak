@@ -11,7 +11,7 @@ import (
 )
 
 // DefaultMinContextLength is the default minimum context window (128k tokens)
-const DefaultMinContextLength int64 = 131072
+const DefaultMinContextLength int64 = 128000
 
 // DefaultProbeTokens is the default approximate input token size for the chat completion validation probe
 const DefaultProbeTokens int = 8192

@@ -37,7 +37,7 @@ spec:
                 - name: COMBO_STRATEGY
                   value: "context-optimized"
                 - name: MIN_CONTEXT_LENGTH
-                  value: "131072"
+                  value: "128000"
                 - name: TEST_PROBE_TOKENS
                   value: "8192"
                 - name: OMNIROUTE_TIMEOUT
