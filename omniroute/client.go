@@ -145,18 +145,28 @@ func (c *Client) TestBatchProviders(ctx context.Context) ([]ProviderTestResult, 
 }
 
 // SyncAvailableModels queries GET /api/synced-available-models?provider=<provider>
-func (c *Client) SyncAvailableModels(ctx context.Context, provider string) error {
+// and returns any synced models reported in the response body.
+func (c *Client) SyncAvailableModels(ctx context.Context, provider string) ([]ModelEntry, error) {
 	path := fmt.Sprintf("/api/synced-available-models?provider=%s", url.QueryEscape(provider))
 	respBody, statusCode, err := c.doRequestWithRetry(ctx, http.MethodGet, path, nil, 3)
 	if err != nil {
-		return fmt.Errorf("failed to sync available models for provider %q: %w", provider, err)
+		return nil, fmt.Errorf("failed to sync available models for provider %q: %w", provider, err)
 	}
 
 	if statusCode < 200 || statusCode >= 300 {
-		return fmt.Errorf("GET %s returned HTTP %d: %s", path, statusCode, string(respBody))
+		return nil, fmt.Errorf("GET %s returned HTTP %d: %s", path, statusCode, string(respBody))
 	}
 
-	return nil
+	if len(bytes.TrimSpace(respBody)) == 0 {
+		return nil, nil
+	}
+
+	var syncedResp SyncedAvailableModelsResponse
+	if err := json.Unmarshal(respBody, &syncedResp); err == nil && len(syncedResp.Models) > 0 {
+		return syncedResp.Models, nil
+	}
+
+	return nil, nil
 }
 
 // GetProviderModels queries GET /api/provider-models?provider=<provider>

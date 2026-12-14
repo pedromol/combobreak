@@ -44,6 +44,7 @@ func (m *ModelEntry) UnmarshalJSON(data []byte) error {
 			MaxContextTokens    any `json:"max_context_tokens,omitempty"`
 			MaxInputTokens      any `json:"max_input_tokens,omitempty"`
 			MaxInputTokensCamel any `json:"maxInputTokens,omitempty"`
+			InputTokenLimit     any `json:"inputTokenLimit,omitempty"`
 		}
 		if err := json.Unmarshal(data, &extra); err == nil {
 			for _, candidate := range []any{
@@ -53,6 +54,7 @@ func (m *ModelEntry) UnmarshalJSON(data []byte) error {
 				extra.MaxContextTokens,
 				extra.MaxInputTokens,
 				extra.MaxInputTokensCamel,
+				extra.InputTokenLimit,
 			} {
 				if v, ok := toInt64(candidate); ok && v > 0 {
 					m.ContextLength = v
@@ -274,6 +276,12 @@ type ModelCompatOverride struct {
 	ID               string          `json:"id"`
 	IsHidden         *bool           `json:"isHidden,omitempty"`
 	HiddenModalities map[string]bool `json:"hiddenModalities,omitempty"`
+}
+
+// SyncedAvailableModelsResponse represents response from GET /api/synced-available-models
+type SyncedAvailableModelsResponse struct {
+	Authoritative bool         `json:"authoritative,omitempty"`
+	Models        []ModelEntry `json:"models,omitempty"`
 }
 
 // ProviderModelsResponse represents response from GET /api/provider-models

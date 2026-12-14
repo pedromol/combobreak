@@ -238,8 +238,9 @@ func (sc *SyncCoordinator) Sync(ctx context.Context, comboName, strategy string,
 		}
 
 		log.Printf("[INFO] [%s] Triggering upstream catalog sync...", provider)
-		if syncErr := sc.Client.SyncAvailableModels(ctx, provider); syncErr != nil {
-			log.Printf("[WARN] [%s] Sychronization failed: %v. Continuing...", provider, syncErr)
+		syncedModels, syncErr := sc.Client.SyncAvailableModels(ctx, provider)
+		if syncErr != nil {
+			log.Printf("[WARN] [%s] Synchronization failed: %v. Continuing...", provider, syncErr)
 		}
 
 		if err := ctx.Err(); err != nil {
@@ -249,8 +250,16 @@ func (sc *SyncCoordinator) Sync(ctx context.Context, comboName, strategy string,
 		log.Printf("[INFO] [%s] Fetching provider models...", provider)
 		providerModelsResp, err := sc.Client.GetProviderModels(ctx, provider)
 		if err != nil {
-			log.Printf("[ERROR] [%s] Failed to fetch provider models: %v. Skipping provider.", provider, err)
-			continue
+			if len(syncedModels) == 0 {
+				log.Printf("[ERROR] [%s] Failed to fetch provider models: %v. Skipping provider.", provider, err)
+				continue
+			}
+			log.Printf("[WARN] [%s] Failed to fetch provider models (%v); proceeding with %d synced model(s).", provider, err, len(syncedModels))
+			providerModelsResp = &ProviderModelsResponse{}
+		}
+
+		if len(syncedModels) > 0 {
+			providerModelsResp.Models = append(providerModelsResp.Models, syncedModels...)
 		}
 
 		// Enrich catalog & context maps with provider-level model metadata

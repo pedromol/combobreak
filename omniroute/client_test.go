@@ -194,13 +194,17 @@ func TestClient_SyncAvailableModels(t *testing.T) {
 			t.Errorf("expected provider 'ollama-cloud', got %s", r.URL.Query().Get("provider"))
 		}
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"synced": true}`))
+		_, _ = w.Write([]byte(`{"authoritative": true, "models": [{"id": "auto", "inputTokenLimit": 1000000}]}`))
 	}))
 	defer ts.Close()
 
 	client := NewClient(ts.URL, "key", ts.Client())
-	if err := client.SyncAvailableModels(context.Background(), "ollama-cloud"); err != nil {
+	models, err := client.SyncAvailableModels(context.Background(), "ollama-cloud")
+	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(models) != 1 || models[0].ID != "auto" || models[0].ContextLength != 1000000 {
+		t.Fatalf("unexpected synced models: %+v", models)
 	}
 }
 

@@ -896,3 +896,60 @@ func TestSyncCoordinator_ConcurrentModelTesting(t *testing.T) {
 			report.TotalModelsTested, len(report.ModelsApproved), len(report.ModelsFailed))
 	}
 }
+
+func TestSyncCoordinator_DiscoversSyncedAvailableModels(t *testing.T) {
+	var savedCombo Combo
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/models":
+			_ = json.NewEncoder(w).Encode(ModelListResponse{Data: []ModelEntry{}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/providers/test-batch":
+			_ = json.NewEncoder(w).Encode(ProviderTestBatchResponse{
+				Results: []ProviderTestResult{{Provider: "kiro", Valid: true}},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/synced-available-models":
+			_, _ = w.Write([]byte(`{
+				"authoritative": true,
+				"models": [
+					{"id": "auto", "inputTokenLimit": 1000000},
+					{"id": "tiny-ctx", "inputTokenLimit": 32000}
+				]
+			}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/provider-models":
+			// Simulates providers like kiro/cohere/llmgateway where provider-models returns empty models
+			_ = json.NewEncoder(w).Encode(ProviderModelsResponse{Models: []ModelEntry{}})
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/provider-models":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/models/test":
+			_ = json.NewEncoder(w).Encode(ModelTestResponse{Status: "ok", LatencyMs: 50, ResponseText: "pong"})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/combos":
+			_ = json.NewEncoder(w).Encode([]Combo{})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/combos":
+			_ = json.NewDecoder(r.Body).Decode(&savedCombo)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "combobreak"})
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	client := NewClient(ts.URL, "test-key", ts.Client())
+	filter := NewModelFilter("combobreak").WithMinContext(128000).WithRequireReasoning(false)
+	coordinator := NewSyncCoordinator(client, filter)
+
+	report, err := coordinator.Sync(context.Background(), "combobreak", "context-optimized", false, false)
+	if err != nil {
+		t.Fatalf("unexpected sync error: %v", err)
+	}
+
+	if report.TotalModelsTested != 1 {
+		t.Fatalf("expected 1 model tested (tiny-ctx filtered by inputTokenLimit), got %d", report.TotalModelsTested)
+	}
+	if len(savedCombo.Models) != 1 || savedCombo.Models[0].Model != "auto" || savedCombo.Models[0].ProviderID != "kiro" {
+		t.Fatalf("expected synced model kiro/auto in saved combo, got %+v", savedCombo.Models)
+	}
+}
