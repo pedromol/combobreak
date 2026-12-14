@@ -267,12 +267,14 @@ func (c *Client) ProbeModelChat(ctx context.Context, providerID, modelID string,
 		targetModel = prov + "/" + targetModel
 	}
 
-	systemPrompt := "You are a helpful assistant. Ignore the reference padding below and follow the user's instruction.\n" + buildProbePadding(probeTokens)
+	userPrompt := "Reply with exactly: pong"
+	if padding := buildProbePadding(probeTokens); padding != "" {
+		userPrompt = "Reference text for context test:\n" + padding + "\n\nReply with exactly: pong"
+	}
 	reqBody := ChatCompletionRequest{
 		Model: targetModel,
 		Messages: []ChatMessage{
-			{Role: "system", Content: systemPrompt},
-			{Role: "user", Content: "Reply with exactly: pong"},
+			{Role: "user", Content: userPrompt},
 		},
 		MaxTokens:   256,
 		Temperature: 0,

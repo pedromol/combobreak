@@ -412,6 +412,9 @@ func TestClient_ProbeModelChat_RequiresPong(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			t.Fatalf("failed to decode request: %v", err)
 		}
+		if len(req.Messages) != 1 || req.Messages[0].Role != "user" {
+			t.Fatalf("expected single user message without system prompt, got %+v", req.Messages)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		switch req.Model {
 		case "prov/valid-pong":

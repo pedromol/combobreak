@@ -734,9 +734,9 @@ func TestSyncCoordinator_ChatProbeRejectsPaidBalanceAndEmpty(t *testing.T) {
 			}
 			probedModels = append(probedModels, req.Model)
 
-			// Verify substantial padding was sent (~4096 tokens -> >= 15000 chars)
-			if len(req.Messages) < 2 || len(req.Messages[0].Content) < 15000 {
-				t.Errorf("expected padded system prompt for %s, got len=%d", req.Model, len(req.Messages[0].Content))
+			// Verify substantial padding was sent in a single user message (~4096 tokens -> >= 15000 chars)
+			if len(req.Messages) != 1 || req.Messages[0].Role != "user" || len(req.Messages[0].Content) < 15000 {
+				t.Errorf("expected padded user prompt for %s, got messages=%d len=%d", req.Model, len(req.Messages), len(req.Messages[0].Content))
 			}
 
 			switch req.Model {
