@@ -64,6 +64,30 @@ func (m *ModelEntry) UnmarshalJSON(data []byte) error {
 		}
 	}
 
+	if m.MaxOutputTokens <= 0 {
+		var extraOut struct {
+			MaxOutputTokensCamel     any `json:"maxOutputTokens,omitempty"`
+			MaxCompletionTokens      any `json:"max_completion_tokens,omitempty"`
+			MaxCompletionTokensCamel any `json:"maxCompletionTokens,omitempty"`
+			OutputTokenLimit         any `json:"output_token_limit,omitempty"`
+			OutputTokenLimitCamel    any `json:"outputTokenLimit,omitempty"`
+		}
+		if err := json.Unmarshal(data, &extraOut); err == nil {
+			for _, candidate := range []any{
+				extraOut.MaxOutputTokensCamel,
+				extraOut.MaxCompletionTokens,
+				extraOut.MaxCompletionTokensCamel,
+				extraOut.OutputTokenLimit,
+				extraOut.OutputTokenLimitCamel,
+			} {
+				if v, ok := toInt64(candidate); ok && v > 0 {
+					m.MaxOutputTokens = v
+					break
+				}
+			}
+		}
+	}
+
 	return nil
 }
 
@@ -284,6 +308,23 @@ type SyncedAvailableModelsResponse struct {
 	Models        []ModelEntry `json:"models,omitempty"`
 }
 
+// ProviderSyncModelsResponse represents response from POST /api/providers/{id}/sync-models?mode=import
+type ProviderSyncModelsResponse struct {
+	OK                   bool         `json:"ok,omitempty"`
+	Provider             string       `json:"provider,omitempty"`
+	Mode                 string       `json:"mode,omitempty"`
+	SyncedModels         int          `json:"syncedModels,omitempty"`
+	AvailableModelsCount int          `json:"availableModelsCount,omitempty"`
+	ImportedCount        int          `json:"importedCount,omitempty"`
+	UpdatedCount         int          `json:"updatedCount,omitempty"`
+	AddedModelIDs        []string     `json:"addedModelIds,omitempty"`
+	RemovedModelIDs      []string     `json:"removedModelIds,omitempty"`
+	Models               []ModelEntry `json:"models,omitempty"`
+	ImportedModels       []ModelEntry `json:"importedModels,omitempty"`
+	Warning              string       `json:"warning,omitempty"`
+	Error                string       `json:"error,omitempty"`
+}
+
 // ProviderModelsResponse represents response from GET /api/provider-models
 type ProviderModelsResponse struct {
 	Models                 []ModelEntry          `json:"models"`
@@ -320,17 +361,46 @@ type ModelTestResponse struct {
 	StatusCode   int    `json:"statusCode,omitempty"`
 }
 
+// ChatToolFunction defines the function schema of a tool in a chat completions request
+type ChatToolFunction struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description,omitempty"`
+	Parameters  map[string]any `json:"parameters,omitempty"`
+}
+
+// ChatTool defines a tool in a chat completions request
+type ChatTool struct {
+	Type     string           `json:"type"`
+	Function ChatToolFunction `json:"function"`
+}
+
+// ChatToolCallFunction represents the invoked function name and JSON arguments
+type ChatToolCallFunction struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+// ChatToolCall represents a single tool call returned by an assistant message
+type ChatToolCall struct {
+	ID       string               `json:"id,omitempty"`
+	Type     string               `json:"type,omitempty"`
+	Function ChatToolCallFunction `json:"function"`
+}
+
 // ChatMessage represents a single message in a chat completions request or response
 type ChatMessage struct {
-	Role             string `json:"role"`
-	Content          string `json:"content"`
-	ReasoningContent string `json:"reasoning_content,omitempty"`
+	Role             string         `json:"role"`
+	Content          string         `json:"content"`
+	ReasoningContent string         `json:"reasoning_content,omitempty"`
+	ToolCalls        []ChatToolCall `json:"tool_calls,omitempty"`
 }
 
 // ChatCompletionRequest payload for POST /v1/chat/completions
 type ChatCompletionRequest struct {
 	Model       string        `json:"model"`
 	Messages    []ChatMessage `json:"messages"`
+	Tools       []ChatTool    `json:"tools,omitempty"`
+	ToolChoice  any           `json:"tool_choice,omitempty"`
 	MaxTokens   int           `json:"max_tokens,omitempty"`
 	Temperature float64       `json:"temperature"`
 	Stream      bool          `json:"stream"`

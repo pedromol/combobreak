@@ -144,6 +144,34 @@ func (c *Client) TestBatchProviders(ctx context.Context) ([]ProviderTestResult, 
 	return batchResp.Results, nil
 }
 
+// ImportProviderModels triggers an upstream remote model import for a provider connection
+// via POST /api/providers/{connectionID}/sync-models?mode=import.
+func (c *Client) ImportProviderModels(ctx context.Context, connectionID string) (*ProviderSyncModelsResponse, error) {
+	connID := strings.TrimSpace(connectionID)
+	if connID == "" {
+		return nil, fmt.Errorf("connection ID is required to import provider models")
+	}
+
+	path := fmt.Sprintf("/api/providers/%s/sync-models?mode=import", url.PathEscape(connID))
+	respBody, statusCode, err := c.doRequestWithRetry(ctx, http.MethodPost, path, nil, 2)
+	if err != nil {
+		return nil, fmt.Errorf("failed to import remote models for connection %q: %w", connID, err)
+	}
+
+	if statusCode < 200 || statusCode >= 300 {
+		return nil, fmt.Errorf("POST %s returned HTTP %d: %s", path, statusCode, string(respBody))
+	}
+
+	var syncResp ProviderSyncModelsResponse
+	if len(bytes.TrimSpace(respBody)) > 0 {
+		if err := json.Unmarshal(respBody, &syncResp); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal sync-models response for connection %q: %w", connID, err)
+		}
+	}
+
+	return &syncResp, nil
+}
+
 // SyncAvailableModels queries GET /api/synced-available-models?provider=<provider>
 // and returns any synced models reported in the response body.
 func (c *Client) SyncAvailableModels(ctx context.Context, provider string) ([]ModelEntry, error) {
@@ -267,9 +295,12 @@ func buildProbePadding(targetTokens int) string {
 	return strings.Repeat(block, reps)
 }
 
-// ProbeModelChat validates a model with a realistic multi-token POST /v1/chat/completions call.
-// This catches models that pass a tiny ping test but fail on real prompt sizes (e.g. paid-balance-only
-// errors, hidden low context limits, empty outputs, or delisted live-catalog models).
+const probeToolName = "probe_ack"
+
+// ProbeModelChat validates a model with a realistic multi-token POST /v1/chat/completions tool-calling probe.
+// This catches models that pass a tiny ping test but fail on real prompt sizes or cannot reliably emit
+// structured tool calls (e.g. OCR/chat-only models, paid-balance-only errors, hidden low context limits,
+// empty outputs, or delisted live-catalog models).
 func (c *Client) ProbeModelChat(ctx context.Context, providerID, modelID string, probeTokens int) (*ModelTestResponse, error) {
 	targetModel := strings.TrimSpace(modelID)
 	prov := strings.TrimSpace(providerID)
@@ -277,16 +308,37 @@ func (c *Client) ProbeModelChat(ctx context.Context, providerID, modelID string,
 		targetModel = prov + "/" + targetModel
 	}
 
-	userPrompt := "Reply with exactly: pong"
+	instruction := fmt.Sprintf("You MUST call the %s tool with status=\"pong\". Do not reply with plain text.", probeToolName)
+	userPrompt := instruction
 	if padding := buildProbePadding(probeTokens); padding != "" {
-		userPrompt = "Reference text for context test:\n" + padding + "\n\nReply with exactly: pong"
+		userPrompt = "Reference text for context test:\n" + padding + "\n\n" + instruction
 	}
 	reqBody := ChatCompletionRequest{
 		Model: targetModel,
 		Messages: []ChatMessage{
 			{Role: "user", Content: userPrompt},
 		},
-		MaxTokens:   256,
+		Tools: []ChatTool{
+			{
+				Type: "function",
+				Function: ChatToolFunction{
+					Name:        probeToolName,
+					Description: "Acknowledge the health check probe by passing status='pong'.",
+					Parameters: map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"status": map[string]any{
+								"type":        "string",
+								"description": "Must be set to 'pong'",
+							},
+						},
+						"required": []string{"status"},
+					},
+				},
+			},
+		},
+		ToolChoice:  "auto",
+		MaxTokens:   1024,
 		Temperature: 0,
 		Stream:      false,
 	}
@@ -340,32 +392,33 @@ func (c *Client) ProbeModelChat(ctx context.Context, providerID, modelID string,
 	reasoning := strings.TrimSpace(msg.ReasoningContent)
 	combined := strings.TrimSpace(content + " " + reasoning)
 
-	if combined == "" {
-		return &ModelTestResponse{
-			Status:     "error",
-			LatencyMs:  latencyMs,
-			StatusCode: statusCode,
-			Error:      "chat probe returned empty response",
-		}, nil
+	if combined != "" {
+		lowerCombined := strings.ToLower(combined)
+		for _, phrase := range billingErrorPhrases {
+			if strings.Contains(lowerCombined, phrase) {
+				snippet := combined
+				if len(snippet) > 200 {
+					snippet = snippet[:200]
+				}
+				return &ModelTestResponse{
+					Status:     "error",
+					LatencyMs:  latencyMs,
+					StatusCode: statusCode,
+					Error:      fmt.Sprintf("billing/balance error in chat response: %s", snippet),
+				}, nil
+			}
+		}
 	}
 
-	lowerCombined := strings.ToLower(combined)
-	for _, phrase := range billingErrorPhrases {
-		if strings.Contains(lowerCombined, phrase) {
-			snippet := combined
-			if len(snippet) > 200 {
-				snippet = snippet[:200]
-			}
+	if len(msg.ToolCalls) == 0 {
+		if combined == "" {
 			return &ModelTestResponse{
 				Status:     "error",
 				LatencyMs:  latencyMs,
 				StatusCode: statusCode,
-				Error:      fmt.Sprintf("billing/balance error in chat response: %s", snippet),
+				Error:      "chat probe returned empty response (no tool call)",
 			}, nil
 		}
-	}
-
-	if !strings.Contains(strings.ToLower(content), "pong") {
 		snippet := combined
 		if len(snippet) > 200 {
 			snippet = snippet[:200]
@@ -374,7 +427,52 @@ func (c *Client) ProbeModelChat(ctx context.Context, providerID, modelID string,
 			Status:     "error",
 			LatencyMs:  latencyMs,
 			StatusCode: statusCode,
-			Error:      fmt.Sprintf("unexpected chat probe response (missing 'pong'): %s", snippet),
+			Error:      fmt.Sprintf("chat probe did not return a tool call: %s", snippet),
+		}, nil
+	}
+
+	var matched *ChatToolCall
+	for i := range msg.ToolCalls {
+		if strings.EqualFold(strings.TrimSpace(msg.ToolCalls[i].Function.Name), probeToolName) {
+			matched = &msg.ToolCalls[i]
+			break
+		}
+	}
+	if matched == nil {
+		return &ModelTestResponse{
+			Status:     "error",
+			LatencyMs:  latencyMs,
+			StatusCode: statusCode,
+			Error:      fmt.Sprintf("chat probe returned unexpected tool call %q (want %q)", msg.ToolCalls[0].Function.Name, probeToolName),
+		}, nil
+	}
+
+	rawArgs := strings.TrimSpace(matched.Function.Arguments)
+	var parsedArgs struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal([]byte(rawArgs), &parsedArgs); err != nil {
+		snippet := rawArgs
+		if len(snippet) > 200 {
+			snippet = snippet[:200]
+		}
+		return &ModelTestResponse{
+			Status:     "error",
+			LatencyMs:  latencyMs,
+			StatusCode: statusCode,
+			Error:      fmt.Sprintf("chat probe returned invalid tool call arguments JSON (%v): %s", err, snippet),
+		}, nil
+	}
+	if !strings.Contains(strings.ToLower(strings.TrimSpace(parsedArgs.Status)), "pong") {
+		snippet := rawArgs
+		if len(snippet) > 200 {
+			snippet = snippet[:200]
+		}
+		return &ModelTestResponse{
+			Status:     "error",
+			LatencyMs:  latencyMs,
+			StatusCode: statusCode,
+			Error:      fmt.Sprintf("chat probe tool call missing expected status 'pong': %s", snippet),
 		}, nil
 	}
 
@@ -382,7 +480,7 @@ func (c *Client) ProbeModelChat(ctx context.Context, providerID, modelID string,
 		Status:       "ok",
 		LatencyMs:    latencyMs,
 		StatusCode:   statusCode,
-		ResponseText: content,
+		ResponseText: fmt.Sprintf("%s(%s)", matched.Function.Name, rawArgs),
 	}, nil
 }
 
@@ -405,7 +503,6 @@ func (c *Client) HideProviderModel(ctx context.Context, providerID, modelID stri
 
 	return nil
 }
-
 
 // GetModels retrieves the list of supported models from GET /v1/models
 func (c *Client) GetModels(ctx context.Context) ([]ModelEntry, error) {

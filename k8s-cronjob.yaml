@@ -35,9 +35,11 @@ spec:
                 - name: COMBO_NAME
                   value: "combobreak"
                 - name: COMBO_STRATEGY
-                  value: "context-optimized"
+                  value: "least-used"
                 - name: MIN_CONTEXT_LENGTH
                   value: "128000"
+                - name: MIN_OUTPUT_TOKENS
+                  value: "16384"
                 - name: TEST_PROBE_TOKENS
                   value: "8192"
                 - name: TEST_CONCURRENCY

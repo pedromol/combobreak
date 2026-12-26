@@ -63,9 +63,10 @@ func (sc *SyncCoordinator) Sync(ctx context.Context, comboName, strategy string,
 		Action: "none",
 	}
 
-	// 1. Fetch catalog from /v1/models to build capability & context index
+	// 1. Fetch catalog from /v1/models to build capability, context & output-limit index
 	catalogMap := make(map[string]ModelEntry)
 	contextMap := make(map[string]int64)
+	outputMap := make(map[string]int64)
 	catalogModels, err := sc.Client.GetModels(ctx)
 	if err != nil {
 		log.Printf("[WARN] Unable to fetch /v1/models catalog (%v); capability checks will rely on provider metadata.", err)
@@ -76,6 +77,9 @@ func (sc *SyncCoordinator) Sync(ctx context.Context, comboName, strategy string,
 			if m.ContextLength > 0 {
 				contextMap[idLower] = m.ContextLength
 			}
+			if m.MaxOutputTokens > 0 {
+				outputMap[idLower] = m.MaxOutputTokens
+			}
 			if idx := strings.LastIndex(idLower, "/"); idx >= 0 {
 				shortID := idLower[idx+1:]
 				catalogMap[shortID] = m
@@ -84,10 +88,15 @@ func (sc *SyncCoordinator) Sync(ctx context.Context, comboName, strategy string,
 						contextMap[shortID] = m.ContextLength
 					}
 				}
+				if m.MaxOutputTokens > 0 {
+					if _, exists := outputMap[shortID]; !exists {
+						outputMap[shortID] = m.MaxOutputTokens
+					}
+				}
 			}
 		}
 		if verbose {
-			log.Printf("[DEBUG] Indexed %d models from /v1/models catalog for capability and context validation.", len(catalogModels))
+			log.Printf("[DEBUG] Indexed %d models from /v1/models catalog for capability, context and output-limit validation.", len(catalogModels))
 		}
 	}
 
@@ -98,11 +107,36 @@ func (sc *SyncCoordinator) Sync(ctx context.Context, comboName, strategy string,
 		return nil, fmt.Errorf("provider batch test failed: %w", err)
 	}
 
+	type activeProvider struct {
+		Name          string
+		ConnectionIDs []string
+	}
+
 	report.TotalProvidersChecked = len(providerResults)
-	var activeProviders []string
+	var (
+		activeProviders      []activeProvider
+		activeProviderIndex  = make(map[string]int)
+		activeProviderNames  []string
+		passedConnectionSets = make(map[string]map[string]bool)
+		providersPassed      int
+	)
 	for _, res := range providerResults {
 		if res.Valid && res.Error == nil {
-			activeProviders = append(activeProviders, res.Provider)
+			providersPassed++
+			provKey := strings.ToLower(strings.TrimSpace(res.Provider))
+			idx, exists := activeProviderIndex[provKey]
+			if !exists {
+				idx = len(activeProviders)
+				activeProviderIndex[provKey] = idx
+				activeProviders = append(activeProviders, activeProvider{Name: res.Provider})
+				activeProviderNames = append(activeProviderNames, res.Provider)
+				passedConnectionSets[provKey] = make(map[string]bool)
+			}
+			connID := strings.TrimSpace(res.ConnectionID)
+			if connID != "" && !passedConnectionSets[provKey][connID] {
+				passedConnectionSets[provKey][connID] = true
+				activeProviders[idx].ConnectionIDs = append(activeProviders[idx].ConnectionIDs, connID)
+			}
 		} else {
 			if verbose {
 				errMsg := "unknown"
@@ -114,14 +148,15 @@ func (sc *SyncCoordinator) Sync(ctx context.Context, comboName, strategy string,
 		}
 	}
 
-	report.ProvidersPassed = len(activeProviders)
-	log.Printf("[INFO] %d of %d providers passed health check: %v", len(activeProviders), len(providerResults), activeProviders)
+	report.ProvidersPassed = providersPassed
+	log.Printf("[INFO] %d of %d providers passed health check: %v", providersPassed, len(providerResults), activeProviderNames)
 
 	// 3. Load existing combo state to preserve working models and allow incremental updates
 	var (
-		currentSteps  []ComboStep
-		targetComboID string
-		comboExists   bool
+		currentSteps     []ComboStep
+		targetComboID    string
+		existingStrategy string
+		comboExists      bool
 	)
 
 	existingCombos, listErr := sc.Client.ListCombos(ctx)
@@ -132,6 +167,7 @@ func (sc *SyncCoordinator) Sync(ctx context.Context, comboName, strategy string,
 			if strings.EqualFold(ex.Name, comboName) || (comboName != "" && strings.EqualFold(ex.ID, comboName)) {
 				comboExists = true
 				targetComboID = ex.ID
+				existingStrategy = strings.TrimSpace(ex.Strategy)
 				if targetComboID == "" {
 					targetComboID = ex.Name
 				}
@@ -175,12 +211,14 @@ func (sc *SyncCoordinator) Sync(ctx context.Context, comboName, strategy string,
 			combo.ID = targetComboID
 			updateErr := sc.Client.UpdateCombo(ctx, targetComboID, combo)
 			if updateErr == nil {
+				existingStrategy = strings.TrimSpace(strategy)
 				return "updated", nil
 			}
 			// If Update returned 404, maybe it was deleted upstream; fallback to create
 			if strings.Contains(updateErr.Error(), "404") {
 				if createErr := sc.Client.CreateCombo(ctx, combo); createErr == nil {
 					comboExists = true
+					existingStrategy = strings.TrimSpace(strategy)
 					return "created", nil
 				}
 			}
@@ -191,6 +229,7 @@ func (sc *SyncCoordinator) Sync(ctx context.Context, comboName, strategy string,
 		createErr := sc.Client.CreateCombo(ctx, combo)
 		if createErr == nil {
 			comboExists = true
+			existingStrategy = strings.TrimSpace(strategy)
 			targetComboID = combo.ID
 			if targetComboID == "" {
 				targetComboID = combo.Name
@@ -206,6 +245,7 @@ func (sc *SyncCoordinator) Sync(ctx context.Context, comboName, strategy string,
 			}
 			if updateErr := sc.Client.UpdateCombo(ctx, targetID, combo); updateErr == nil {
 				comboExists = true
+				existingStrategy = strings.TrimSpace(strategy)
 				targetComboID = targetID
 				return "updated", nil
 			}
@@ -214,10 +254,10 @@ func (sc *SyncCoordinator) Sync(ctx context.Context, comboName, strategy string,
 		return "", fmt.Errorf("failed to create combo %q: %w", comboName, createErr)
 	}
 
-	// Clean existing combo steps: deduplicate and prune models failing capability or min-context checks
+	// Clean existing combo steps: deduplicate and prune models failing capability, min-context, or min-output checks
 	if comboExists && len(currentSteps) > 0 {
 		cleaned, deduped := deduplicateSteps(currentSteps)
-		cleaned, pruned := pruneInvalidSteps(cleaned, catalogMap, contextMap, sc.Filter, comboName)
+		cleaned, pruned := pruneInvalidSteps(cleaned, catalogMap, contextMap, outputMap, sc.Filter, comboName)
 		if deduped || pruned {
 			currentSteps = cleaned
 			log.Printf("[INFO] Cleaned existing combo %q (deduped=%t, pruned=%t, %d models left). Updating combo in OmniRoute...",
@@ -232,12 +272,37 @@ func (sc *SyncCoordinator) Sync(ctx context.Context, comboName, strategy string,
 	}
 
 	// 4. Sequential processing of each active provider
-	for _, provider := range activeProviders {
+	for _, activeProv := range activeProviders {
+		provider := activeProv.Name
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 
-		log.Printf("[INFO] [%s] Triggering upstream catalog sync...", provider)
+		if len(activeProv.ConnectionIDs) > 0 {
+			if dryRun {
+				log.Printf("[INFO] [DRY RUN] [%s] Skipping remote model import for %d connection(s).", provider, len(activeProv.ConnectionIDs))
+			} else {
+				for _, connID := range activeProv.ConnectionIDs {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					log.Printf("[INFO] [%s] Importing remote models for connection %s via POST /api/providers/%s/sync-models?mode=import...", provider, connID, connID)
+					importResp, importErr := sc.Client.ImportProviderModels(ctx, connID)
+					if importErr != nil {
+						log.Printf("[WARN] [%s] Remote model import failed for connection %s: %v. Continuing...", provider, connID, importErr)
+					} else if importResp != nil {
+						log.Printf("[INFO] [%s] Remote models imported (connection: %s, synced: %d, available: %d, imported: %d, updated: %d, added: %d).",
+							provider, connID, importResp.SyncedModels, importResp.AvailableModelsCount, importResp.ImportedCount, importResp.UpdatedCount, len(importResp.AddedModelIDs))
+					}
+				}
+			}
+		}
+
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		log.Printf("[INFO] [%s] Fetching synced available models...", provider)
 		syncedModels, syncErr := sc.Client.SyncAvailableModels(ctx, provider)
 		if syncErr != nil {
 			log.Printf("[WARN] [%s] Synchronization failed: %v. Continuing...", provider, syncErr)
@@ -262,7 +327,7 @@ func (sc *SyncCoordinator) Sync(ctx context.Context, comboName, strategy string,
 			providerModelsResp.Models = append(providerModelsResp.Models, syncedModels...)
 		}
 
-		// Enrich catalog & context maps with provider-level model metadata
+		// Enrich catalog, context & output-limit maps with provider-level model metadata
 		for _, m := range providerModelsResp.Models {
 			idLower := strings.ToLower(strings.TrimSpace(m.ID))
 			if idLower == "" {
@@ -275,6 +340,12 @@ func (sc *SyncCoordinator) Sync(ctx context.Context, comboName, strategy string,
 					contextMap[idLower] = m.ContextLength
 				}
 			}
+			if m.MaxOutputTokens > 0 {
+				outputMap[provKey] = m.MaxOutputTokens
+				if _, exists := outputMap[idLower]; !exists {
+					outputMap[idLower] = m.MaxOutputTokens
+				}
+			}
 			if m.Capabilities != nil {
 				if existing, ok := catalogMap[provKey]; !ok || existing.Capabilities == nil {
 					catalogMap[provKey] = m
@@ -284,9 +355,9 @@ func (sc *SyncCoordinator) Sync(ctx context.Context, comboName, strategy string,
 
 		// Re-check existing combo steps now that provider-level metadata is loaded
 		if comboExists && len(currentSteps) > 0 {
-			if pruned, removed := pruneInvalidSteps(currentSteps, catalogMap, contextMap, sc.Filter, comboName); removed {
+			if pruned, removed := pruneInvalidSteps(currentSteps, catalogMap, contextMap, outputMap, sc.Filter, comboName); removed {
 				currentSteps = pruned
-				log.Printf("[INFO] [%s] Pruned invalid/low-context models from combo %q (%d models left). Updating combo in OmniRoute...", provider, comboName, len(currentSteps))
+				log.Printf("[INFO] [%s] Pruned invalid/low-context/low-output models from combo %q (%d models left). Updating combo in OmniRoute...", provider, comboName, len(currentSteps))
 				act, saveErr := saveCombo()
 				if saveErr != nil {
 					log.Printf("[ERROR] Failed to update combo after pruning models: %v", saveErr)
@@ -448,11 +519,16 @@ func (sc *SyncCoordinator) Sync(ctx context.Context, comboName, strategy string,
 	}
 
 	reordered := sortStepsByContext(currentSteps, contextMap)
-	if !dryRun && reordered && comboExists && len(currentSteps) > 0 {
-		log.Printf("[INFO] Reordered combo %q models by context length (largest first). Updating combo in OmniRoute...", comboName)
+	strategyChanged := comboExists && strategy != "" && !strings.EqualFold(existingStrategy, strings.TrimSpace(strategy))
+	if !dryRun && (reordered || strategyChanged) && comboExists && len(currentSteps) > 0 {
+		if strategyChanged {
+			log.Printf("[INFO] Strategy changed for combo %q (%q -> %q). Updating combo in OmniRoute...", comboName, existingStrategy, strategy)
+		} else {
+			log.Printf("[INFO] Reordered combo %q models by context length (largest first). Updating combo in OmniRoute...", comboName)
+		}
 		act, saveErr := saveCombo()
 		if saveErr != nil {
-			log.Printf("[ERROR] Failed to update combo after reordering: %v", saveErr)
+			log.Printf("[ERROR] Failed to update combo after finalizing changes: %v", saveErr)
 		} else {
 			report.Action = act
 		}
@@ -567,7 +643,12 @@ func lookupCatalogEntry(catalog map[string]ModelEntry, provider, modelID string)
 	}
 	bareLower := strings.ToLower(stripProviderPrefix(provider, modelID))
 	if provider != "" {
-		if entry, ok := catalog[strings.ToLower(provider)+"/"+bareLower]; ok {
+		provLower := strings.ToLower(provider)
+		// Check exact provider/idLower first (handles double-prefixed catalog IDs like openrouter/openrouter/free)
+		if entry, ok := catalog[provLower+"/"+idLower]; ok {
+			return entry, true
+		}
+		if entry, ok := catalog[provLower+"/"+bareLower]; ok {
 			return entry, true
 		}
 	}
@@ -587,32 +668,49 @@ func lookupCatalogEntry(catalog map[string]ModelEntry, provider, modelID string)
 	return ModelEntry{}, false
 }
 
-// lookupContextLength resolves the known context window for a provider/model pair
-func lookupContextLength(contextMap map[string]int64, provider, modelID string) int64 {
+// lookupTokenLimit resolves a numeric token limit (context length or max output tokens) for a provider/model pair
+func lookupTokenLimit(limitMap map[string]int64, provider, modelID string) int64 {
+	if len(limitMap) == 0 {
+		return 0
+	}
 	idLower := strings.ToLower(strings.TrimSpace(modelID))
 	if idLower == "" {
 		return 0
 	}
 	bareLower := strings.ToLower(stripProviderPrefix(provider, modelID))
 	if provider != "" {
-		if ctxLen, ok := contextMap[strings.ToLower(provider)+"/"+bareLower]; ok && ctxLen > 0 {
-			return ctxLen
+		provLower := strings.ToLower(provider)
+		if v, ok := limitMap[provLower+"/"+idLower]; ok && v > 0 {
+			return v
+		}
+		if v, ok := limitMap[provLower+"/"+bareLower]; ok && v > 0 {
+			return v
 		}
 	}
-	if ctxLen, ok := contextMap[idLower]; ok && ctxLen > 0 {
-		return ctxLen
+	if v, ok := limitMap[idLower]; ok && v > 0 {
+		return v
 	}
 	if bareLower != idLower {
-		if ctxLen, ok := contextMap[bareLower]; ok && ctxLen > 0 {
-			return ctxLen
+		if v, ok := limitMap[bareLower]; ok && v > 0 {
+			return v
 		}
 	}
 	if idx := strings.LastIndex(bareLower, "/"); idx >= 0 {
-		if ctxLen, ok := contextMap[bareLower[idx+1:]]; ok && ctxLen > 0 {
-			return ctxLen
+		if v, ok := limitMap[bareLower[idx+1:]]; ok && v > 0 {
+			return v
 		}
 	}
 	return 0
+}
+
+// lookupContextLength resolves the known context window for a provider/model pair
+func lookupContextLength(contextMap map[string]int64, provider, modelID string) int64 {
+	return lookupTokenLimit(contextMap, provider, modelID)
+}
+
+// lookupMaxOutputTokens resolves the known max output token limit for a provider/model pair
+func lookupMaxOutputTokens(outputMap map[string]int64, provider, modelID string) int64 {
+	return lookupTokenLimit(outputMap, provider, modelID)
 }
 
 // sortStepsByContext orders combo steps from largest to smallest known context window.
@@ -642,11 +740,12 @@ func sortStepsByContext(steps []ComboStep, contextMap map[string]int64) bool {
 	return false
 }
 
-// pruneInvalidSteps removes steps that fail the minimum context threshold or required capabilities (tool calling + reasoning).
+// pruneInvalidSteps removes steps that fail the minimum context/output thresholds or required capabilities (tool calling + reasoning).
 func pruneInvalidSteps(
 	steps []ComboStep,
 	catalog map[string]ModelEntry,
 	contextMap map[string]int64,
+	outputMap map[string]int64,
 	filter *ModelFilter,
 	comboName string,
 ) ([]ComboStep, bool) {
@@ -661,6 +760,14 @@ func pruneInvalidSteps(
 		if filter.MinContextLength > 0 && ctxLen > 0 && ctxLen < filter.MinContextLength {
 			log.Printf("[WARN] Removing existing model %q (provider: %s) from combo %q: context_length=%d < min=%d",
 				s.Model, s.ProviderID, comboName, ctxLen, filter.MinContextLength)
+			removed = true
+			continue
+		}
+
+		maxOut := lookupMaxOutputTokens(outputMap, s.ProviderID, s.Model)
+		if filter.MinOutputTokens > 0 && maxOut > 0 && maxOut < filter.MinOutputTokens {
+			log.Printf("[WARN] Removing existing model %q (provider: %s) from combo %q: max_output_tokens=%d < min=%d",
+				s.Model, s.ProviderID, comboName, maxOut, filter.MinOutputTokens)
 			removed = true
 			continue
 		}
@@ -681,7 +788,7 @@ func pruneInvalidSteps(
 	return kept, removed
 }
 
-// extractCandidateModels collects models from provider response and filters by tool calling, reasoning, and min context
+// extractCandidateModels collects models from provider response and filters by tool calling, reasoning, min context, and min output tokens
 func (sc *SyncCoordinator) extractCandidateModels(
 	provider string,
 	resp *ProviderModelsResponse,
@@ -707,9 +814,10 @@ func (sc *SyncCoordinator) extractCandidateModels(
 			return
 		}
 
-		// Resolve capabilities and context length from entry or catalog
+		// Resolve capabilities, context length, and max output tokens from entry or catalog
 		var caps *ModelCapabilities
 		var ctxLen int64
+		var maxOut int64
 
 		if entry != nil {
 			if entry.Capabilities != nil {
@@ -718,39 +826,40 @@ func (sc *SyncCoordinator) extractCandidateModels(
 			if entry.ContextLength > 0 {
 				ctxLen = entry.ContextLength
 			}
+			if entry.MaxOutputTokens > 0 {
+				maxOut = entry.MaxOutputTokens
+			}
+		}
+
+		mergeCatalog := func(catEntry ModelEntry) {
+			if caps == nil && catEntry.Capabilities != nil {
+				caps = catEntry.Capabilities
+			}
+			if ctxLen <= 0 && catEntry.ContextLength > 0 {
+				ctxLen = catEntry.ContextLength
+			}
+			if maxOut <= 0 && catEntry.MaxOutputTokens > 0 {
+				maxOut = catEntry.MaxOutputTokens
+			}
 		}
 
 		if catEntry, found := catalog[strings.ToLower(provider+"/"+idTrimmed)]; found {
-			if caps == nil && catEntry.Capabilities != nil {
-				caps = catEntry.Capabilities
-			}
-			if ctxLen <= 0 && catEntry.ContextLength > 0 {
-				ctxLen = catEntry.ContextLength
-			}
+			mergeCatalog(catEntry)
 		}
 		if catEntry, found := catalog[idLower]; found {
-			if caps == nil && catEntry.Capabilities != nil {
-				caps = catEntry.Capabilities
-			}
-			if ctxLen <= 0 && catEntry.ContextLength > 0 {
-				ctxLen = catEntry.ContextLength
-			}
+			mergeCatalog(catEntry)
 		}
 		if idx := strings.LastIndex(idLower, "/"); idx >= 0 {
 			if catEntry, found := catalog[idLower[idx+1:]]; found {
-				if caps == nil && catEntry.Capabilities != nil {
-					caps = catEntry.Capabilities
-				}
-				if ctxLen <= 0 && catEntry.ContextLength > 0 {
-					ctxLen = catEntry.ContextLength
-				}
+				mergeCatalog(catEntry)
 			}
 		}
 
 		m := ModelEntry{
-			ID:            idTrimmed,
-			Capabilities:  caps,
-			ContextLength: ctxLen,
+			ID:              idTrimmed,
+			Capabilities:    caps,
+			ContextLength:   ctxLen,
+			MaxOutputTokens: maxOut,
 		}
 
 		// Verify tool calling (and reasoning when required) capabilities when available
@@ -769,6 +878,14 @@ func (sc *SyncCoordinator) extractCandidateModels(
 		if sc.Filter != nil && !sc.Filter.MeetsMinContext(&m) {
 			if verbose {
 				log.Printf("[DEBUG] [%s] Excluding %q: context_length=%d < min=%d", provider, idTrimmed, m.ContextLength, sc.Filter.MinContextLength)
+			}
+			return
+		}
+
+		// Verify minimum max output tokens when output metadata is available
+		if sc.Filter != nil && !sc.Filter.MeetsMinOutput(&m) {
+			if verbose {
+				log.Printf("[DEBUG] [%s] Excluding %q: max_output_tokens=%d < min=%d", provider, idTrimmed, m.MaxOutputTokens, sc.Filter.MinOutputTokens)
 			}
 			return
 		}

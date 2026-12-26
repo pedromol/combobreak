@@ -13,6 +13,7 @@ type FilterResult struct {
 	HasReason       bool
 	IsFree          bool
 	MeetsMinContext bool
+	MeetsMinOutput  bool
 	FreeReason      string
 	RejectNotes     []string
 }
@@ -21,6 +22,7 @@ type FilterResult struct {
 type ModelFilter struct {
 	ExcludedComboName string
 	MinContextLength  int64
+	MinOutputTokens   int64
 	RequireReasoning  bool
 }
 
@@ -35,6 +37,12 @@ func NewModelFilter(excludedComboName string) *ModelFilter {
 // WithMinContext configures the minimum required context window in tokens (0 disables the check)
 func (f *ModelFilter) WithMinContext(minContextLength int64) *ModelFilter {
 	f.MinContextLength = minContextLength
+	return f
+}
+
+// WithMinOutput configures the minimum required max output tokens (0 disables the check)
+func (f *ModelFilter) WithMinOutput(minOutputTokens int64) *ModelFilter {
+	f.MinOutputTokens = minOutputTokens
 	return f
 }
 
@@ -54,6 +62,18 @@ func (f *ModelFilter) MeetsMinContext(m *ModelEntry) bool {
 		return true
 	}
 	return m.ContextLength >= f.MinContextLength
+}
+
+// MeetsMinOutput checks if the model satisfies the minimum max output tokens requirement.
+// Models without output limit metadata (MaxOutputTokens <= 0) are allowed by design.
+func (f *ModelFilter) MeetsMinOutput(m *ModelEntry) bool {
+	if f.MinOutputTokens <= 0 {
+		return true
+	}
+	if m == nil || m.MaxOutputTokens <= 0 {
+		return true
+	}
+	return m.MaxOutputTokens >= f.MinOutputTokens
 }
 
 // HasToolCalling checks if the model supports tool/function calling
@@ -192,7 +212,12 @@ func (f *ModelFilter) Evaluate(m *ModelEntry) FilterResult {
 		res.RejectNotes = append(res.RejectNotes, fmt.Sprintf("context length %d below minimum %d", m.ContextLength, f.MinContextLength))
 	}
 
-	res.Passed = res.HasToolCall && (!f.RequireReasoning || res.HasReason) && res.IsFree && res.MeetsMinContext
+	res.MeetsMinOutput = f.MeetsMinOutput(m)
+	if !res.MeetsMinOutput {
+		res.RejectNotes = append(res.RejectNotes, fmt.Sprintf("max output tokens %d below minimum %d", m.MaxOutputTokens, f.MinOutputTokens))
+	}
+
+	res.Passed = res.HasToolCall && (!f.RequireReasoning || res.HasReason) && res.IsFree && res.MeetsMinContext && res.MeetsMinOutput
 	return res
 }
 

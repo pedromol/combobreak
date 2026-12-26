@@ -13,6 +13,9 @@ import (
 // DefaultMinContextLength is the default minimum context window (128k tokens)
 const DefaultMinContextLength int64 = 128000
 
+// DefaultMinOutputTokens is the default minimum max output tokens (16k tokens)
+const DefaultMinOutputTokens int64 = 16384
+
 // DefaultProbeTokens is the default approximate input token size for the chat completion validation probe
 const DefaultProbeTokens int = 8192
 
@@ -21,6 +24,9 @@ const DefaultTestConcurrency int = 4
 
 // DefaultRequireReasoning controls whether models must declare reasoning capability by default
 const DefaultRequireReasoning bool = false
+
+// DefaultStrategy is the default OmniRoute combo routing strategy
+const DefaultStrategy string = "least-used"
 
 // Config holds the runtime configuration for combobreak
 type Config struct {
@@ -33,6 +39,7 @@ type Config struct {
 	Interval         time.Duration
 	Timeout          time.Duration
 	MinContextLength int64
+	MinOutputTokens  int64
 	ProbeTokens      int
 	TestConcurrency  int
 	RequireReasoning bool
@@ -59,6 +66,15 @@ func LoadFromEnvAndFlags(args []string) (*Config, error) {
 			return nil, fmt.Errorf("invalid MIN_CONTEXT_LENGTH %q: must be a non-negative integer", envMinCtx)
 		}
 		defaultMinContext = parsed
+	}
+
+	defaultMinOutput := DefaultMinOutputTokens
+	if envMinOut := os.Getenv("MIN_OUTPUT_TOKENS"); envMinOut != "" {
+		parsed, err := strconv.ParseInt(strings.TrimSpace(envMinOut), 10, 64)
+		if err != nil || parsed < 0 {
+			return nil, fmt.Errorf("invalid MIN_OUTPUT_TOKENS %q: must be a non-negative integer", envMinOut)
+		}
+		defaultMinOutput = parsed
 	}
 
 	defaultProbeTokens := DefaultProbeTokens
@@ -92,9 +108,10 @@ func LoadFromEnvAndFlags(args []string) (*Config, error) {
 		BaseURL:          getEnvOrDefault("OMNIROUTE_BASE_URL", "http://localhost:20128"),
 		APIKey:           os.Getenv("OMNIROUTE_API_KEY"),
 		ComboName:        getEnvOrDefault("COMBO_NAME", "combobreak"),
-		Strategy:         getEnvOrDefault("COMBO_STRATEGY", "context-optimized"),
+		Strategy:         getEnvOrDefault("COMBO_STRATEGY", DefaultStrategy),
 		Timeout:          defaultTimeout,
 		MinContextLength: defaultMinContext,
+		MinOutputTokens:  defaultMinOutput,
 		ProbeTokens:      defaultProbeTokens,
 		TestConcurrency:  defaultConcurrency,
 		RequireReasoning: defaultRequireReasoning,
@@ -104,12 +121,13 @@ func LoadFromEnvAndFlags(args []string) (*Config, error) {
 	fs.StringVar(&cfg.BaseURL, "base-url", cfg.BaseURL, "OmniRoute base URL (env: OMNIROUTE_BASE_URL)")
 	fs.StringVar(&cfg.APIKey, "api-key", cfg.APIKey, "OmniRoute API Key (env: OMNIROUTE_API_KEY)")
 	fs.StringVar(&cfg.ComboName, "combo-name", cfg.ComboName, "Name of the combo to create or update")
-	fs.StringVar(&cfg.Strategy, "strategy", cfg.Strategy, "Combo routing strategy (context-optimized, priority, round-robin, etc.)")
+	fs.StringVar(&cfg.Strategy, "strategy", cfg.Strategy, "Combo routing strategy (least-used, auto, round-robin, priority, context-optimized, etc.; env: COMBO_STRATEGY)")
 	fs.BoolVar(&cfg.DryRun, "dry-run", false, "Preview matching models without modifying combos in OmniRoute")
 	fs.BoolVar(&cfg.Verbose, "verbose", false, "Enable verbose logging of model evaluations")
 	fs.DurationVar(&cfg.Interval, "interval", 0, "Periodic sync interval (e.g. 1h, 30m). If 0, runs once and exits")
 	fs.DurationVar(&cfg.Timeout, "timeout", cfg.Timeout, "HTTP client timeout (env: OMNIROUTE_TIMEOUT)")
 	fs.Int64Var(&cfg.MinContextLength, "min-context", cfg.MinContextLength, "Minimum context window in tokens (0 to disable; env: MIN_CONTEXT_LENGTH)")
+	fs.Int64Var(&cfg.MinOutputTokens, "min-output-tokens", cfg.MinOutputTokens, "Minimum max output tokens (0 to disable; env: MIN_OUTPUT_TOKENS)")
 	fs.IntVar(&cfg.ProbeTokens, "probe-tokens", cfg.ProbeTokens, "Approximate input tokens for /v1/chat/completions balance/context probe (0 to disable; env: TEST_PROBE_TOKENS)")
 	fs.IntVar(&cfg.TestConcurrency, "concurrency", cfg.TestConcurrency, "Number of parallel workers for model testing (env: TEST_CONCURRENCY)")
 	fs.BoolVar(&cfg.RequireReasoning, "require-reasoning", cfg.RequireReasoning, "Require reasoning capability on models (env: REQUIRE_REASONING)")
@@ -120,6 +138,9 @@ func LoadFromEnvAndFlags(args []string) (*Config, error) {
 
 	if cfg.MinContextLength < 0 {
 		return nil, fmt.Errorf("min-context must be non-negative, got %d", cfg.MinContextLength)
+	}
+	if cfg.MinOutputTokens < 0 {
+		return nil, fmt.Errorf("min-output-tokens must be non-negative, got %d", cfg.MinOutputTokens)
 	}
 	if cfg.ProbeTokens < 0 {
 		return nil, fmt.Errorf("probe-tokens must be non-negative, got %d", cfg.ProbeTokens)
@@ -137,7 +158,7 @@ func LoadFromEnvAndFlags(args []string) (*Config, error) {
 		cfg.ComboName = "combobreak"
 	}
 	if cfg.Strategy == "" {
-		cfg.Strategy = "context-optimized"
+		cfg.Strategy = DefaultStrategy
 	}
 
 	return cfg, nil

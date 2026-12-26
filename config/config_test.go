@@ -28,14 +28,17 @@ func TestLoadFromEnvAndFlags(t *testing.T) {
 	if cfg.ComboName != "combobreak" {
 		t.Errorf("expected default combo name combobreak, got %s", cfg.ComboName)
 	}
-	if cfg.Strategy != "context-optimized" {
-		t.Errorf("expected default strategy context-optimized, got %s", cfg.Strategy)
+	if cfg.Strategy != DefaultStrategy {
+		t.Errorf("expected default strategy %s, got %s", DefaultStrategy, cfg.Strategy)
 	}
 	if cfg.Timeout != 60*time.Second {
 		t.Errorf("expected default timeout 60s, got %v", cfg.Timeout)
 	}
 	if cfg.MinContextLength != DefaultMinContextLength {
 		t.Errorf("expected default min context %d, got %d", DefaultMinContextLength, cfg.MinContextLength)
+	}
+	if cfg.MinOutputTokens != DefaultMinOutputTokens {
+		t.Errorf("expected default min output %d, got %d", DefaultMinOutputTokens, cfg.MinOutputTokens)
 	}
 	if cfg.ProbeTokens != DefaultProbeTokens {
 		t.Errorf("expected default probe tokens %d, got %d", DefaultProbeTokens, cfg.ProbeTokens)
@@ -185,6 +188,45 @@ func TestLoadFromEnvAndFlags_InvalidMinContext(t *testing.T) {
 	}
 }
 
+func TestLoadFromEnvAndFlags_MinOutputTokens(t *testing.T) {
+	_ = os.Setenv("MIN_OUTPUT_TOKENS", "32768")
+	defer func() {
+		_ = os.Unsetenv("MIN_OUTPUT_TOKENS")
+	}()
+
+	cfg, err := LoadFromEnvAndFlags([]string{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.MinOutputTokens != 32768 {
+		t.Errorf("expected MinOutputTokens 32768 from env, got %d", cfg.MinOutputTokens)
+	}
+
+	// Flag overrides env (including 0 to disable)
+	cfgFlag, err := LoadFromEnvAndFlags([]string{"-min-output-tokens", "0"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfgFlag.MinOutputTokens != 0 {
+		t.Errorf("expected MinOutputTokens 0 from flag override, got %d", cfgFlag.MinOutputTokens)
+	}
+
+	_ = os.Setenv("MIN_OUTPUT_TOKENS", "invalid")
+	if _, err := LoadFromEnvAndFlags([]string{}); err == nil {
+		t.Fatal("expected error for invalid MIN_OUTPUT_TOKENS, got nil")
+	}
+
+	_ = os.Setenv("MIN_OUTPUT_TOKENS", "-10")
+	if _, err := LoadFromEnvAndFlags([]string{}); err == nil {
+		t.Fatal("expected error for negative MIN_OUTPUT_TOKENS, got nil")
+	}
+
+	_ = os.Unsetenv("MIN_OUTPUT_TOKENS")
+	if _, err := LoadFromEnvAndFlags([]string{"-min-output-tokens", "-1"}); err == nil {
+		t.Fatal("expected error for negative -min-output-tokens flag, got nil")
+	}
+}
+
 func TestLoadFromEnvAndFlags_EnvTimeout(t *testing.T) {
 	_ = os.Setenv("OMNIROUTE_TIMEOUT", "45s")
 	defer func() {
@@ -249,5 +291,36 @@ func TestLoadFromEnvAndFlags_FlagOverride(t *testing.T) {
 	}
 	if cfg.Timeout != 10*time.Second {
 		t.Errorf("expected Timeout 10s, got %v", cfg.Timeout)
+	}
+}
+
+func TestLoadFromEnvAndFlags_Strategy(t *testing.T) {
+	_ = os.Setenv("COMBO_STRATEGY", "auto")
+	defer func() {
+		_ = os.Unsetenv("COMBO_STRATEGY")
+	}()
+
+	cfg, err := LoadFromEnvAndFlags([]string{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.Strategy != "auto" {
+		t.Errorf("expected Strategy auto from env, got %s", cfg.Strategy)
+	}
+
+	cfgFlag, err := LoadFromEnvAndFlags([]string{"-strategy", "round-robin"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfgFlag.Strategy != "round-robin" {
+		t.Errorf("expected Strategy round-robin from flag override, got %s", cfgFlag.Strategy)
+	}
+
+	cfgEmpty, err := LoadFromEnvAndFlags([]string{"-strategy", ""})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfgEmpty.Strategy != DefaultStrategy {
+		t.Errorf("expected empty Strategy flag to fallback to %s, got %s", DefaultStrategy, cfgEmpty.Strategy)
 	}
 }

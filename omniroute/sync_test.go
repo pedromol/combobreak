@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -734,9 +735,12 @@ func TestSyncCoordinator_ChatProbeRejectsPaidBalanceAndEmpty(t *testing.T) {
 			}
 			probedModels = append(probedModels, req.Model)
 
-			// Verify substantial padding was sent in a single user message (~4096 tokens -> >= 15000 chars)
+			// Verify substantial padding and tool definition were sent in a single user message (~4096 tokens -> >= 15000 chars)
 			if len(req.Messages) != 1 || req.Messages[0].Role != "user" || len(req.Messages[0].Content) < 15000 {
 				t.Errorf("expected padded user prompt for %s, got messages=%d len=%d", req.Model, len(req.Messages), len(req.Messages[0].Content))
+			}
+			if len(req.Tools) != 1 || req.Tools[0].Function.Name != probeToolName {
+				t.Errorf("expected %s tool in probe request for %s, got %+v", probeToolName, req.Model, req.Tools)
 			}
 
 			switch req.Model {
@@ -759,7 +763,17 @@ func TestSyncCoordinator_ChatProbeRejectsPaidBalanceAndEmpty(t *testing.T) {
 			case "pollinations/truly-free-model":
 				_ = json.NewEncoder(w).Encode(ChatCompletionResponse{
 					Choices: []ChatCompletionChoice{{
-						Message: ChatMessage{Role: "assistant", Content: "pong"},
+						Message: ChatMessage{
+							Role: "assistant",
+							ToolCalls: []ChatToolCall{{
+								ID:   "call_1",
+								Type: "function",
+								Function: ChatToolCallFunction{
+									Name:      probeToolName,
+									Arguments: `{"status":"pong"}`,
+								},
+							}},
+						},
 					}},
 				})
 			default:
@@ -951,5 +965,309 @@ func TestSyncCoordinator_DiscoversSyncedAvailableModels(t *testing.T) {
 	}
 	if len(savedCombo.Models) != 1 || savedCombo.Models[0].Model != "auto" || savedCombo.Models[0].ProviderID != "kiro" {
 		t.Fatalf("expected synced model kiro/auto in saved combo, got %+v", savedCombo.Models)
+	}
+}
+
+func TestSyncCoordinator_ImportsRemoteModelsPerConnection(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		callOrder      []string
+		importCalls    int32
+		provModelsGets int32
+	)
+
+	recordCall := func(step string) {
+		mu.Lock()
+		callOrder = append(callOrder, step)
+		mu.Unlock()
+	}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/models":
+			_ = json.NewEncoder(w).Encode(ModelListResponse{Data: []ModelEntry{}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/providers/test-batch":
+			_ = json.NewEncoder(w).Encode(ProviderTestBatchResponse{
+				Results: []ProviderTestResult{
+					{Provider: "openrouter", ConnectionID: "conn-1", Valid: true},
+					{Provider: "openrouter", ConnectionID: "conn-2", Valid: true},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/providers/conn-1/sync-models":
+			if r.URL.Query().Get("mode") != "import" {
+				t.Errorf("expected mode=import, got %q", r.URL.Query().Get("mode"))
+			}
+			atomic.AddInt32(&importCalls, 1)
+			recordCall("import:conn-1")
+			_ = json.NewEncoder(w).Encode(ProviderSyncModelsResponse{
+				OK:                   true,
+				Provider:             "openrouter",
+				SyncedModels:         1,
+				AvailableModelsCount: 1,
+				ImportedCount:        1,
+				AddedModelIDs:        []string{"remote-new:free"},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/providers/conn-2/sync-models":
+			if r.URL.Query().Get("mode") != "import" {
+				t.Errorf("expected mode=import, got %q", r.URL.Query().Get("mode"))
+			}
+			atomic.AddInt32(&importCalls, 1)
+			recordCall("import:conn-2")
+			// Simulate one failing connection import — sync should still proceed
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"upstream listing unsupported"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/synced-available-models":
+			recordCall("synced-available-models")
+			_ = json.NewEncoder(w).Encode(SyncedAvailableModelsResponse{
+				Authoritative: true,
+				Models:        []ModelEntry{{ID: "remote-new:free", ContextLength: 131072}},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/provider-models":
+			atomic.AddInt32(&provModelsGets, 1)
+			recordCall("provider-models")
+			_ = json.NewEncoder(w).Encode(ProviderModelsResponse{Models: []ModelEntry{}})
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/provider-models":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/models/test":
+			_ = json.NewEncoder(w).Encode(ModelTestResponse{Status: "ok", LatencyMs: 40, ResponseText: "pong"})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/combos":
+			_ = json.NewEncoder(w).Encode([]Combo{})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/combos":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "combobreak"})
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	client := NewClient(ts.URL, "test-key", ts.Client())
+	client.RetryBaseDelay = 5 * time.Millisecond
+	filter := NewModelFilter("combobreak").WithMinContext(128000).WithRequireReasoning(false)
+	coordinator := NewSyncCoordinator(client, filter)
+
+	// Normal run: should import both connections before fetching synced/provider models, and process provider once
+	report, err := coordinator.Sync(context.Background(), "combobreak", "context-optimized", false, false)
+	if err != nil {
+		t.Fatalf("unexpected sync error: %v", err)
+	}
+	if atomic.LoadInt32(&importCalls) != 2 {
+		t.Fatalf("expected 2 remote import calls, got %d", importCalls)
+	}
+	if atomic.LoadInt32(&provModelsGets) != 1 {
+		t.Fatalf("expected provider to be processed once across 2 connections, got %d", provModelsGets)
+	}
+	if len(callOrder) < 4 || callOrder[0] != "import:conn-1" || callOrder[1] != "import:conn-2" || callOrder[2] != "synced-available-models" || callOrder[3] != "provider-models" {
+		t.Fatalf("unexpected call order: %v", callOrder)
+	}
+	if len(report.ModelsApproved) != 1 || report.ModelsApproved[0].Model != "remote-new:free" {
+		t.Fatalf("expected remote-new:free approved, got %+v", report.ModelsApproved)
+	}
+
+	// Dry-run: should skip remote import calls
+	atomic.StoreInt32(&importCalls, 0)
+	dryReport, err := coordinator.Sync(context.Background(), "combobreak", "context-optimized", true, false)
+	if err != nil {
+		t.Fatalf("unexpected dry-run error: %v", err)
+	}
+	if dryReport.Action != "dry-run" {
+		t.Fatalf("expected dry-run action, got %q", dryReport.Action)
+	}
+	if atomic.LoadInt32(&importCalls) != 0 {
+		t.Fatalf("expected 0 import calls during dry-run, got %d", importCalls)
+	}
+}
+
+func TestSyncCoordinator_PrunesAndExcludesLowMaxOutputTokens(t *testing.T) {
+	var testedModels []string
+	var lastSavedCombo Combo
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/models":
+			resp := ModelListResponse{
+				Object: "list",
+				Data: []ModelEntry{
+					{
+						ID:              "openrouter/openrouter/free",
+						ContextLength:   200000,
+						MaxOutputTokens: 8000,
+						Capabilities:    &ModelCapabilities{ToolCalling: boolPtr(true), Reasoning: boolPtr(true)},
+					},
+					{
+						ID:              "openrouter/recursive/flint-v1.1:free",
+						ContextLength:   262144,
+						MaxOutputTokens: 65536,
+						Capabilities:    &ModelCapabilities{ToolCalling: boolPtr(true), Reasoning: boolPtr(true)},
+					},
+					{
+						ID:              "openrouter/small-out:free",
+						ContextLength:   200000,
+						MaxOutputTokens: 4096,
+						Capabilities:    &ModelCapabilities{ToolCalling: boolPtr(true), Reasoning: boolPtr(true)},
+					},
+				},
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+
+		case r.Method == http.MethodPost && r.URL.Path == "/api/providers/test-batch":
+			_ = json.NewEncoder(w).Encode(ProviderTestBatchResponse{
+				Results: []ProviderTestResult{
+					{Provider: "openrouter", Valid: true},
+				},
+			})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/api/combos":
+			_ = json.NewEncoder(w).Encode([]Combo{
+				{
+					ID:       "combo-1",
+					Name:     "combobreak",
+					Strategy: "context-optimized",
+					Models: []ComboStep{
+						{Model: "openrouter/free", ProviderID: "openrouter"},
+						{Model: "recursive/flint-v1.1:free", ProviderID: "openrouter"},
+					},
+				},
+			})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/api/synced-available-models":
+			_, _ = w.Write([]byte(`{"models":[]}`))
+
+		case r.Method == http.MethodGet && r.URL.Path == "/api/provider-models":
+			_ = json.NewEncoder(w).Encode(ProviderModelsResponse{
+				Models: []ModelEntry{
+					{ID: "openrouter/free"},
+					{ID: "recursive/flint-v1.1:free"},
+					{ID: "small-out:free"},
+				},
+			})
+
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/provider-models":
+			_, _ = w.Write([]byte(`{"ok":true}`))
+
+		case r.Method == http.MethodPost && r.URL.Path == "/api/models/test":
+			var req ModelTestRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			testedModels = append(testedModels, req.ModelID)
+			_ = json.NewEncoder(w).Encode(ModelTestResponse{Status: "ok", LatencyMs: 50, ResponseText: "pong"})
+
+		case r.Method == http.MethodPut && r.URL.Path == "/api/combos/combo-1":
+			_ = json.NewDecoder(r.Body).Decode(&lastSavedCombo)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	client := NewClient(ts.URL, "key", ts.Client())
+	filter := NewModelFilter("combobreak").WithMinContext(128000).WithMinOutput(16384)
+	coordinator := NewSyncCoordinator(client, filter)
+
+	report, err := coordinator.Sync(context.Background(), "combobreak", "context-optimized", false, true)
+	if err != nil {
+		t.Fatalf("unexpected sync error: %v", err)
+	}
+
+	if len(testedModels) != 1 || testedModels[0] != "recursive/flint-v1.1:free" {
+		t.Fatalf("expected only recursive/flint-v1.1:free to be tested, got %v", testedModels)
+	}
+	if len(report.ModelsApproved) != 1 || report.ModelsApproved[0].Model != "recursive/flint-v1.1:free" {
+		t.Fatalf("expected openrouter/free to be pruned and only recursive/flint-v1.1:free approved, got %+v", report.ModelsApproved)
+	}
+	if len(lastSavedCombo.Models) != 1 || lastSavedCombo.Models[0].Model != "recursive/flint-v1.1:free" {
+		t.Fatalf("expected saved combo to contain only recursive/flint-v1.1:free, got %+v", lastSavedCombo.Models)
+	}
+}
+
+func TestSyncCoordinator_UpdatesStrategyWhenUnchangedModels(t *testing.T) {
+	var (
+		putCount       int
+		lastSavedCombo Combo
+	)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/models":
+			_ = json.NewEncoder(w).Encode(ModelListResponse{
+				Data: []ModelEntry{
+					{
+						ID:              "openrouter/good-model:free",
+						ContextLength:   200000,
+						MaxOutputTokens: 32768,
+						Capabilities:    &ModelCapabilities{ToolCalling: boolPtr(true), Reasoning: boolPtr(true)},
+					},
+				},
+			})
+
+		case r.Method == http.MethodPost && r.URL.Path == "/api/providers/test-batch":
+			_ = json.NewEncoder(w).Encode(ProviderTestBatchResponse{
+				Results: []ProviderTestResult{
+					{Provider: "openrouter", Valid: true},
+				},
+			})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/api/combos":
+			_ = json.NewEncoder(w).Encode([]Combo{
+				{
+					ID:       "combo-1",
+					Name:     "combobreak",
+					Strategy: "context-optimized",
+					Models: []ComboStep{
+						{Model: "good-model:free", ProviderID: "openrouter"},
+					},
+				},
+			})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/api/synced-available-models":
+			_, _ = w.Write([]byte(`{"models":[]}`))
+
+		case r.Method == http.MethodGet && r.URL.Path == "/api/provider-models":
+			_ = json.NewEncoder(w).Encode(ProviderModelsResponse{
+				Models: []ModelEntry{
+					{ID: "good-model:free"},
+				},
+			})
+
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/provider-models":
+			_, _ = w.Write([]byte(`{"ok":true}`))
+
+		case r.Method == http.MethodPost && r.URL.Path == "/api/models/test":
+			_ = json.NewEncoder(w).Encode(ModelTestResponse{Status: "ok", LatencyMs: 50, ResponseText: "pong"})
+
+		case r.Method == http.MethodPut && r.URL.Path == "/api/combos/combo-1":
+			putCount++
+			_ = json.NewDecoder(r.Body).Decode(&lastSavedCombo)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	client := NewClient(ts.URL, "key", ts.Client())
+	filter := NewModelFilter("combobreak").WithMinContext(128000).WithMinOutput(16384)
+	coordinator := NewSyncCoordinator(client, filter)
+
+	report, err := coordinator.Sync(context.Background(), "combobreak", "least-used", false, true)
+	if err != nil {
+		t.Fatalf("unexpected sync error: %v", err)
+	}
+
+	if putCount != 1 {
+		t.Fatalf("expected combo PUT to update strategy, got %d PUT calls", putCount)
+	}
+	if lastSavedCombo.Strategy != "least-used" {
+		t.Fatalf("expected saved strategy least-used, got %q", lastSavedCombo.Strategy)
+	}
+	if report.Action != "updated" {
+		t.Fatalf("expected action updated, got %q", report.Action)
 	}
 }

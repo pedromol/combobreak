@@ -174,3 +174,54 @@ func TestModelEntry_UnmarshalContextLengthVariants(t *testing.T) {
 		})
 	}
 }
+
+func TestModelEntry_UnmarshalMaxOutputTokensVariants(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want int64
+	}{
+		{
+			name: "standard max_output_tokens",
+			raw:  `{"id":"m1","max_output_tokens":8000}`,
+			want: 8000,
+		},
+		{
+			name: "camelCase maxOutputTokens",
+			raw:  `{"id":"m2","maxOutputTokens":16384}`,
+			want: 16384,
+		},
+		{
+			name: "snake_case max_completion_tokens",
+			raw:  `{"id":"m3","max_completion_tokens":32768}`,
+			want: 32768,
+		},
+		{
+			name: "camelCase maxCompletionTokens as string",
+			raw:  `{"id":"m4","maxCompletionTokens":"65536"}`,
+			want: 65536,
+		},
+		{
+			name: "outputTokenLimit fallback",
+			raw:  `{"id":"m5","outputTokenLimit":8192}`,
+			want: 8192,
+		},
+		{
+			name: "missing max output defaults to 0",
+			raw:  `{"id":"m6"}`,
+			want: 0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var entry ModelEntry
+			if err := json.Unmarshal([]byte(tt.raw), &entry); err != nil {
+				t.Fatalf("unexpected unmarshal error: %v", err)
+			}
+			if entry.MaxOutputTokens != tt.want {
+				t.Errorf("expected MaxOutputTokens=%d, got %d", tt.want, entry.MaxOutputTokens)
+			}
+		})
+	}
+}

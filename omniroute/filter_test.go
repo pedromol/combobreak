@@ -236,3 +236,59 @@ func TestFilterModel_MinContextLength(t *testing.T) {
 		}
 	})
 }
+
+func TestFilterModel_MinOutputTokens(t *testing.T) {
+	filter := NewModelFilter("combobreak").WithMinOutput(16384)
+
+	baseCaps := &ModelCapabilities{
+		ToolCalling: boolPtr(true),
+		Reasoning:   boolPtr(true),
+	}
+
+	t.Run("Rejects model below minimum output tokens", func(t *testing.T) {
+		m := ModelEntry{
+			ID:              "openrouter/openrouter/free",
+			ContextLength:   200000,
+			MaxOutputTokens: 8000,
+			Capabilities:    baseCaps,
+		}
+		res := filter.Evaluate(&m)
+		if res.Passed {
+			t.Fatalf("expected low output token model to be rejected")
+		}
+		if res.MeetsMinOutput {
+			t.Errorf("expected MeetsMinOutput=false")
+		}
+	})
+
+	t.Run("Accepts model meeting minimum output tokens", func(t *testing.T) {
+		m := ModelEntry{
+			ID:              "groq/qwen/qwen3.8-27b:free",
+			ContextLength:   131072,
+			MaxOutputTokens: 16384,
+			Capabilities:    baseCaps,
+		}
+		res := filter.Evaluate(&m)
+		if !res.Passed {
+			t.Fatalf("expected 16k output model to pass, got notes: %v", res.RejectNotes)
+		}
+		if !res.MeetsMinOutput {
+			t.Errorf("expected MeetsMinOutput=true")
+		}
+	})
+
+	t.Run("Allows model without output metadata", func(t *testing.T) {
+		m := ModelEntry{
+			ID:              "provider/unknown-out:free",
+			MaxOutputTokens: 0,
+			Capabilities:    baseCaps,
+		}
+		res := filter.Evaluate(&m)
+		if !res.Passed {
+			t.Fatalf("expected model with unknown max output (0) to pass, got notes: %v", res.RejectNotes)
+		}
+		if !res.MeetsMinOutput {
+			t.Errorf("expected MeetsMinOutput=true for unknown max output")
+		}
+	})
+}

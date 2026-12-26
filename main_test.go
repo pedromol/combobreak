@@ -21,6 +21,7 @@ func TestRunSync_EndToEnd(t *testing.T) {
 	var (
 		catalogCalled int32
 		batchCalled   int32
+		importCalled  int32
 		syncCalled    int32
 		modelsCalled  int32
 		unhideCalled  int32
@@ -63,9 +64,10 @@ func TestRunSync_EndToEnd(t *testing.T) {
 			resp := omniroute.ProviderTestBatchResponse{
 				Results: []omniroute.ProviderTestResult{
 					{
-						Provider: "github",
-						Valid:    true,
-						Error:    nil,
+						Provider:     "github",
+						ConnectionID: "conn-github-1",
+						Valid:        true,
+						Error:        nil,
 					},
 					{
 						Provider: "uncloseai",
@@ -75,6 +77,14 @@ func TestRunSync_EndToEnd(t *testing.T) {
 				},
 			}
 			_ = json.NewEncoder(w).Encode(resp)
+
+		case r.Method == http.MethodPost && r.URL.Path == "/api/providers/conn-github-1/sync-models":
+			if r.URL.Query().Get("mode") != "import" {
+				t.Errorf("expected mode=import on sync-models, got %q", r.URL.Query().Get("mode"))
+			}
+			atomic.AddInt32(&importCalled, 1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true,"provider":"github","syncedModels":2,"availableModelsCount":2,"importedCount":1}`))
 
 		case r.Method == http.MethodGet && r.URL.Path == "/api/synced-available-models":
 			atomic.AddInt32(&syncCalled, 1)
@@ -174,6 +184,9 @@ func TestRunSync_EndToEnd(t *testing.T) {
 	}
 	if atomic.LoadInt32(&batchCalled) != 1 {
 		t.Errorf("expected test-batch called 1, got %d", batchCalled)
+	}
+	if atomic.LoadInt32(&importCalled) != 1 {
+		t.Errorf("expected sync-models import called 1, got %d", importCalled)
 	}
 	if atomic.LoadInt32(&syncCalled) != 1 {
 		t.Errorf("expected synced-available-models called 1, got %d", syncCalled)

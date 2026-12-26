@@ -410,7 +410,7 @@ func TestNewClient_DefaultHTTPClient(t *testing.T) {
 	}
 }
 
-func TestClient_ProbeModelChat_RequiresPong(t *testing.T) {
+func TestClient_ProbeModelChat_RequiresToolCall(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req ChatCompletionRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -419,9 +419,31 @@ func TestClient_ProbeModelChat_RequiresPong(t *testing.T) {
 		if len(req.Messages) != 1 || req.Messages[0].Role != "user" {
 			t.Fatalf("expected single user message without system prompt, got %+v", req.Messages)
 		}
+		if len(req.Tools) != 1 || req.Tools[0].Function.Name != probeToolName {
+			t.Fatalf("expected %s tool definition in request, got %+v", probeToolName, req.Tools)
+		}
+		if req.ToolChoice != "auto" {
+			t.Fatalf("expected tool_choice=auto, got %v", req.ToolChoice)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		switch req.Model {
-		case "prov/valid-pong":
+		case "prov/valid-tool-call":
+			_ = json.NewEncoder(w).Encode(ChatCompletionResponse{
+				Choices: []ChatCompletionChoice{{
+					Message: ChatMessage{
+						Role: "assistant",
+						ToolCalls: []ChatToolCall{{
+							ID:   "call_1",
+							Type: "function",
+							Function: ChatToolCallFunction{
+								Name:      probeToolName,
+								Arguments: `{"status":"pong"}`,
+							},
+						}},
+					},
+				}},
+			})
+		case "prov/plain-text-pong":
 			_ = json.NewEncoder(w).Encode(ChatCompletionResponse{
 				Choices: []ChatCompletionChoice{{
 					Message: ChatMessage{Role: "assistant", Content: "Pong."},
@@ -436,7 +458,55 @@ func TestClient_ProbeModelChat_RequiresPong(t *testing.T) {
 		case "prov/reasoning-only-no-content":
 			_ = json.NewEncoder(w).Encode(ChatCompletionResponse{
 				Choices: []ChatCompletionChoice{{
-					Message: ChatMessage{Role: "assistant", Content: "", ReasoningContent: "I should reply with pong"},
+					Message: ChatMessage{Role: "assistant", Content: "", ReasoningContent: "I should call probe_ack with pong"},
+				}},
+			})
+		case "prov/wrong-tool-name":
+			_ = json.NewEncoder(w).Encode(ChatCompletionResponse{
+				Choices: []ChatCompletionChoice{{
+					Message: ChatMessage{
+						Role: "assistant",
+						ToolCalls: []ChatToolCall{{
+							ID:   "call_2",
+							Type: "function",
+							Function: ChatToolCallFunction{
+								Name:      "other_tool",
+								Arguments: `{"status":"pong"}`,
+							},
+						}},
+					},
+				}},
+			})
+		case "prov/invalid-tool-json":
+			_ = json.NewEncoder(w).Encode(ChatCompletionResponse{
+				Choices: []ChatCompletionChoice{{
+					Message: ChatMessage{
+						Role: "assistant",
+						ToolCalls: []ChatToolCall{{
+							ID:   "call_3",
+							Type: "function",
+							Function: ChatToolCallFunction{
+								Name:      probeToolName,
+								Arguments: `{not-json`,
+							},
+						}},
+					},
+				}},
+			})
+		case "prov/wrong-tool-arg":
+			_ = json.NewEncoder(w).Encode(ChatCompletionResponse{
+				Choices: []ChatCompletionChoice{{
+					Message: ChatMessage{
+						Role: "assistant",
+						ToolCalls: []ChatToolCall{{
+							ID:   "call_4",
+							Type: "function",
+							Function: ChatToolCallFunction{
+								Name:      probeToolName,
+								Arguments: `{"status":"ok"}`,
+							},
+						}},
+					},
 				}},
 			})
 		default:
@@ -447,28 +517,111 @@ func TestClient_ProbeModelChat_RequiresPong(t *testing.T) {
 
 	client := NewClient(ts.URL, "key", ts.Client())
 
-	okResp, err := client.ProbeModelChat(context.Background(), "prov", "valid-pong", 64)
+	okResp, err := client.ProbeModelChat(context.Background(), "prov", "valid-tool-call", 64)
 	if err != nil {
-		t.Fatalf("unexpected error for valid-pong: %v", err)
+		t.Fatalf("unexpected error for valid-tool-call: %v", err)
 	}
 	if okResp.Status != "ok" {
-		t.Errorf("expected ok for valid-pong, got %+v", okResp)
+		t.Errorf("expected ok for valid-tool-call, got %+v", okResp)
+	}
+
+	plainTextResp, err := client.ProbeModelChat(context.Background(), "prov", "plain-text-pong", 64)
+	if err != nil {
+		t.Fatalf("unexpected error for plain-text-pong: %v", err)
+	}
+	if plainTextResp.Status != "error" || !strings.Contains(plainTextResp.Error, "did not return a tool call") {
+		t.Errorf("expected error mentioning missing tool call for plain-text-pong, got %+v", plainTextResp)
 	}
 
 	noCreditsResp, err := client.ProbeModelChat(context.Background(), "prov", "no-credits-http200", 64)
 	if err != nil {
 		t.Fatalf("unexpected error for no-credits-http200: %v", err)
 	}
-	if noCreditsResp.Status != "error" || !strings.Contains(noCreditsResp.Error, "missing 'pong'") {
-		t.Errorf("expected error mentioning missing 'pong' for no-credits-http200, got %+v", noCreditsResp)
+	if noCreditsResp.Status != "error" || !strings.Contains(noCreditsResp.Error, "did not return a tool call") {
+		t.Errorf("expected error for no-credits-http200, got %+v", noCreditsResp)
 	}
 
 	reasoningOnlyResp, err := client.ProbeModelChat(context.Background(), "prov", "reasoning-only-no-content", 64)
 	if err != nil {
 		t.Fatalf("unexpected error for reasoning-only-no-content: %v", err)
 	}
-	if reasoningOnlyResp.Status != "error" || !strings.Contains(reasoningOnlyResp.Error, "missing 'pong'") {
-		t.Errorf("expected error mentioning missing 'pong' for reasoning-only-no-content, got %+v", reasoningOnlyResp)
+	if reasoningOnlyResp.Status != "error" || !strings.Contains(reasoningOnlyResp.Error, "did not return a tool call") {
+		t.Errorf("expected error mentioning missing tool call for reasoning-only-no-content, got %+v", reasoningOnlyResp)
+	}
+
+	wrongNameResp, err := client.ProbeModelChat(context.Background(), "prov", "wrong-tool-name", 64)
+	if err != nil {
+		t.Fatalf("unexpected error for wrong-tool-name: %v", err)
+	}
+	if wrongNameResp.Status != "error" || !strings.Contains(wrongNameResp.Error, "unexpected tool call") {
+		t.Errorf("expected unexpected tool call error, got %+v", wrongNameResp)
+	}
+
+	invalidJSONResp, err := client.ProbeModelChat(context.Background(), "prov", "invalid-tool-json", 64)
+	if err != nil {
+		t.Fatalf("unexpected error for invalid-tool-json: %v", err)
+	}
+	if invalidJSONResp.Status != "error" || !strings.Contains(invalidJSONResp.Error, "invalid tool call arguments JSON") {
+		t.Errorf("expected invalid JSON error, got %+v", invalidJSONResp)
+	}
+
+	wrongArgResp, err := client.ProbeModelChat(context.Background(), "prov", "wrong-tool-arg", 64)
+	if err != nil {
+		t.Fatalf("unexpected error for wrong-tool-arg: %v", err)
+	}
+	if wrongArgResp.Status != "error" || !strings.Contains(wrongArgResp.Error, "missing expected status 'pong'") {
+		t.Errorf("expected missing expected status error, got %+v", wrongArgResp)
 	}
 }
 
+func TestClient_ImportProviderModels(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != http.MethodPost {
+			t.Errorf("expected POST, got %s", r.Method)
+		}
+		if r.URL.Query().Get("mode") != "import" {
+			t.Errorf("expected mode=import, got %q", r.URL.Query().Get("mode"))
+		}
+
+		switch r.URL.Path {
+		case "/api/providers/conn-123/sync-models":
+			_ = json.NewEncoder(w).Encode(ProviderSyncModelsResponse{
+				OK:                   true,
+				Provider:             "openrouter",
+				Mode:                 "merge",
+				SyncedModels:         12,
+				AvailableModelsCount: 15,
+				ImportedCount:        3,
+				UpdatedCount:         1,
+				AddedModelIDs:        []string{"model-a", "model-b"},
+			})
+		case "/api/providers/conn-404/sync-models":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"Connection not found"}`))
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	client := NewClient(ts.URL, "key", ts.Client())
+	client.RetryBaseDelay = 5 * time.Millisecond
+
+	resp, err := client.ImportProviderModels(context.Background(), "conn-123")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !resp.OK || resp.SyncedModels != 12 || resp.ImportedCount != 3 || len(resp.AddedModelIDs) != 2 {
+		t.Errorf("unexpected import response: %+v", resp)
+	}
+
+	if _, err := client.ImportProviderModels(context.Background(), "conn-404"); err == nil {
+		t.Error("expected error for HTTP 404, got nil")
+	}
+
+	if _, err := client.ImportProviderModels(context.Background(), "   "); err == nil {
+		t.Error("expected error for empty connection ID, got nil")
+	}
+}
